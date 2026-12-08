@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import logging
@@ -20,6 +21,11 @@ MODES = ("samples", "window", "full")
 MIN_CUES = 10
 # Above this spread between window residuals, the windows disagree: there are cuts.
 WINDOW_SPREAD_WARNING_MS = 400
+# Cues longer than this are not dialogue (release credits, signs, a title kept
+# on screen for half an hour in some fansubs). alass reads each cue as speech:
+# one of them can pull the whole alignment. They are left out of the alignment
+# and get the correction of their nearest neighbour.
+MAX_ALIGN_CUE_MS = 15_000
 
 
 class SyncError(RuntimeError):
@@ -149,6 +155,35 @@ def _extract_reference(settings: Settings, request: SyncRequest, probe: media.Pr
     return cues, reads
 
 
+def _for_alignment(cues: list[subs.Cue]) -> list[subs.Cue]:
+    kept = [cue for cue in cues if cue.end - cue.start <= MAX_ALIGN_CUE_MS]
+    return kept if len(kept) >= MIN_CUES else cues
+
+
+def _apply(candidate: list[subs.Cue], aligned: list[subs.Cue], after: list[subs.Cue],
+           ratio: float) -> list[subs.Cue]:
+    """Apply what alass did to `aligned` (a subset of `candidate`) to every candidate cue.
+
+    Each cue takes the offset of the aligned cue nearest in time, so cuts found by
+    alass carry over to the cues it did not see.
+    """
+    points = sorted((b.start, a.start - ratio * b.start)
+                    for b, a in zip(aligned, after) if a.start > 0 or b.start == 0)
+    if not points:
+        return candidate
+    starts = [point[0] for point in points]
+    out = []
+    for cue in candidate:
+        i = bisect.bisect_left(starts, cue.start)
+        neighbours = [k for k in (i - 1, i) if 0 <= k < len(points)]
+        offset = min((points[k] for k in neighbours), key=lambda point: abs(point[0] - cue.start))[1]
+        start = max(0, round(cue.start * ratio + offset))
+        end = round(cue.end * ratio + offset)
+        if end > start:
+            out.append(subs.Cue(start, end, cue.text))
+    return sorted(out, key=lambda cue: cue.start)
+
+
 def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_cache: Path,
              progress: Progress = lambda step: None) -> tuple[dict, str]:
     """Run one synchronization. Returns (report, corrected SRT text)."""
@@ -222,17 +257,21 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
     progress("Synchronisation avec alass")
     candidate_path = workdir / "candidate.srt"
     output_path = workdir / "output.srt"
-    subs.save_srt(candidate, candidate_path)
-    shutil.copyfile(ref_srt, workdir / "reference.srt")
+    aligned = _for_alignment(candidate)
+    reference_aligned = _for_alignment(reference)
+    log.info("alignment: %d/%d candidate cues, %d/%d reference cues (longer than %d s left out)",
+             len(aligned), len(candidate), len(reference_aligned), len(reference), MAX_ALIGN_CUE_MS // 1000)
+    subs.save_srt(aligned, candidate_path)
+    subs.save_srt(reference_aligned, workdir / "reference.srt")
     split = request.mode == "full"
     align.run_alass(settings, workdir / "reference.srt", candidate_path, output_path, split=split)
     after_raw = subs.parse_srt(subs.decode_bytes(output_path.read_bytes()), raw=True)
     timed("alass", t)
-    if len(after_raw) != len(candidate):
-        log.warning("alass returned %d cues for %d", len(after_raw), len(candidate))
+    if len(after_raw) != len(aligned):
+        log.warning("alass returned %d cues for %d", len(after_raw), len(aligned))
 
-    correction = align.measure(candidate, after_raw)
-    corrected = sorted((cue for cue in after_raw if cue.end > cue.start), key=lambda cue: cue.start)
+    correction = align.measure(aligned, after_raw)
+    corrected = _apply(candidate, aligned, after_raw, correction.ratio)
     if windows:
         check_windows = [tuple(w) for w in windows]
     else:
@@ -240,7 +279,7 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
         check_windows = _plan_windows("samples", duration, request) or []
     t = time.monotonic()
     progress("Vérification par fenêtre")
-    checks = align.window_check(settings, reference, corrected, check_windows, workdir)
+    checks = align.window_check(settings, reference_aligned, _for_alignment(corrected), check_windows, workdir)
     timed("check", t)
 
     residuals = [c["residualMs"] for c in checks if c["residualMs"] is not None]
