@@ -1,0 +1,26 @@
+// Fork addition: same look as the player's own indicator (Indicator.less). See CUSTOM.md.
+
+.speed-osd-container {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 4rem;
+    user-select: none;
+    pointer-events: none;
+
+    .speed-osd {
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        height: 100%;
+        padding: 0 2rem;
+        border-radius: 4rem;
+        text-align: center;
+        font-weight: bold;
+        font-variant-numeric: tabular-nums;
+        color: var(--foreground-color-primary);
+        background-color: var(--modal-background-color);
+    }
+}

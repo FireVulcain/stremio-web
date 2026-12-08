@@ -40,7 +40,7 @@ const useVideo = require('./useVideo');
 const { default: useAudio } = require('./useAudio');
 const { default: useSubtitles } = require('./useSubtitles');
 const { useAlassSync } = require('stremio/custom/autosync'); // fork: alass sync, see CUSTOM.md
-const { usePersoVideo } = require('stremio/custom/perso'); // fork: perso, see CUSTOM.md
+const { usePersoVideo, usePersoSpeedKeys, SpeedOsd } = require('stremio/custom/perso'); // fork: perso, see CUSTOM.md
 const styles = require('./styles');
 const Video = require('./Video');
 const { default: Indicator } = require('./Indicator/Indicator');
@@ -867,6 +867,7 @@ const Player = () => {
             onPlaybackSpeedChanged(speed);
         }
     }, [video.state.playbackSpeed, onPlaybackSpeedChanged]), !menusOpen);
+    const persoSpeedOsd = usePersoSpeedKeys(video, !menusOpen); // fork: perso, see CUSTOM.md
 
     useShortcut('videoScale', onVideoScaleChanged, !menusOpen && video.state.videoScale !== null);
 
@@ -1200,8 +1201,9 @@ const Player = () => {
             <Indicator
                 className={classnames(styles['layer'], styles['indicator-layer'])}
                 videoState={video.state}
-                disabled={subtitlesMenuOpen || speedMenuOpen}
+                disabled={subtitlesMenuOpen || speedMenuOpen || persoSpeedOsd.shown} // fork: perso, see CUSTOM.md
             />
+            <SpeedOsd className={classnames(styles['layer'], styles['indicator-layer'])} {...persoSpeedOsd} /* fork: perso, see CUSTOM.md */ />
             {
                 nextVideoPopupOpen ?
                     <NextVideoPopup
