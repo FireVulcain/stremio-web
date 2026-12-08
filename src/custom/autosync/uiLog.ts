@@ -10,7 +10,9 @@ export type UiEventName =
     'click' | 'job-started' |
     'partial-received' | 'partial-applied' | 'partial-ignored' |
     'final-received' | 'final-applied' | 'final-not-selected' | 'track-selected' |
-    'manual-pick' | 'seek' | 'error' | 'aborted';
+    'manual-pick' | 'seek' | 'error' | 'aborted' |
+    // Perso (src/custom/perso/): audio track picked when a video loads.
+    'audio-selected';
 
 export type UiDetails = Record<string, string | number | boolean | null | undefined>;
 

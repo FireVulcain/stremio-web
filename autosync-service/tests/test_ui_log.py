@@ -20,6 +20,15 @@ class SanitizeTests(unittest.TestCase):
         self.assertEqual(event["at"], NOW)
         self.assertEqual(event["fields"], {"seq": 5, "step": 1, "selected": True, "reason": "progress"})
 
+    def test_audio_choice_keeps_cyrillic_titles(self) -> None:
+        event = uilog.sanitize_event({
+            "event": "audio-selected", "at": NOW,
+            "details": {"run": 1, "reason": "first-allowed", "chosen": "1:jpn",
+                        "tracks": "1:jpn Japanese | 2:rus? Многоголосый [x]"},
+        }, NOW)
+        self.assertEqual(event["event"], "audio-selected")
+        self.assertEqual(event["fields"]["tracks"], "1:jpn Japanese | 2:rus? Многоголосый [x]")
+
     def test_unknown_event_and_bad_shapes_are_refused(self) -> None:
         self.assertIsNone(uilog.sanitize_event({"event": "anything"}, NOW))
         self.assertIsNone(uilog.sanitize_event("click", NOW))

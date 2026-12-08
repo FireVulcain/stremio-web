@@ -36,6 +36,7 @@ EVENTS = frozenset({
     "seek",                # the player jumped while the job ran
     "error",               # error shown to the user
     "aborted",             # run cancelled (new click, other video): phase reached
+    "audio-selected",      # perso: audio track picked at load (tracks seen, choice, reason)
 })
 
 JOB_ID = re.compile(r"^[0-9a-f]{8,32}$")
