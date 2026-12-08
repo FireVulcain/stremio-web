@@ -1,5 +1,7 @@
 """Serve a folder over HTTP with Range support, like a debrid host would.
 
+GET /__stats returns the total number of bytes sent so far.
+
 python tests/serve_media.py [FOLDER] [--port 8099] [--rate-mbps 0]
 --rate-mbps limits the bandwidth, to see how much a mode really reads.
 """
@@ -7,6 +9,7 @@ python tests/serve_media.py [FOLDER] [--port 8099] [--rate-mbps 0]
 from __future__ import annotations
 
 import argparse
+import mimetypes
 import os
 import re
 import time
@@ -20,6 +23,13 @@ class RangeHandler(SimpleHTTPRequestHandler):
     served = 0
 
     def send_head(self):
+        if self.path == "/__stats":
+            body = str(RangeHandler.served).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return None
         path = Path(self.translate_path(self.path))
         if not path.is_file():
             self.send_error(404)
@@ -37,7 +47,9 @@ class RangeHandler(SimpleHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         else:
             self.send_response(200)
-        self.send_header("Content-Type", "video/x-matroska")
+        self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "video/x-matroska")
+        # Test tool only: lets the web player fetch subtitles from here.
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
         self.end_headers()

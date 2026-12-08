@@ -15,6 +15,7 @@ const { default: AutoSync } = require('./AutoSync');
 const { default: Stepper } = require('./Stepper');
 const { default: SyncButton } = require('./SyncButton');
 const { default: SubtitleVariant } = require('./SubtitleVariant');
+const { AlassSync } = require('stremio/custom/autosync'); // fork: alass sync, see CUSTOM.md
 const { snapSubtitleDelay, SUBTITLES_DELAY_STEP_MS } = require('../subtitleDelay');
 
 const OFF_LANGUAGE = 'off';
@@ -287,6 +288,7 @@ const SubtitlesMenu = React.memo(React.forwardRef((props, ref) => {
                     {liveSyncButton}
                     {delayStepper}
                 </div>
+                {props.alassSync ? <AlassSync {...props.alassSync} compact /> : null /* fork: alass sync, see CUSTOM.md */}
                 {
                     variants.length > 0 ?
                         <div className={styles['variants-list']}>
@@ -359,6 +361,7 @@ const SubtitlesMenu = React.memo(React.forwardRef((props, ref) => {
                             :
                             null
                     }
+                    {props.alassSync ? <AlassSync {...props.alassSync} /> : null /* fork: alass sync, see CUSTOM.md */}
                     {delayStepper}
                     {sizeStepper}
                     {offsetStepper}
@@ -414,6 +417,7 @@ SubtitlesMenu.propTypes = {
     onExtraSubtitlesSizeChanged: PropTypes.func,
     onOpenLiveSync: PropTypes.func,
     onClose: PropTypes.func,
+    alassSync: PropTypes.object, // fork: alass sync, see CUSTOM.md
     autoSync: PropTypes.shape({
         state: PropTypes.oneOf(['preparing', 'idle', 'syncing', 'synced', 'in-sync', 'no-match', 'error']).isRequired,
         onClick: PropTypes.func.isRequired,

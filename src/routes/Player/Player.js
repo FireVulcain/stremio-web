@@ -39,6 +39,7 @@ const { default: useStatistics } = require('./useStatistics');
 const useVideo = require('./useVideo');
 const { default: useAudio } = require('./useAudio');
 const { default: useSubtitles } = require('./useSubtitles');
+const { useAlassSync } = require('stremio/custom/autosync'); // fork: alass sync, see CUSTOM.md
 const styles = require('./styles');
 const Video = require('./Video');
 const { default: Indicator } = require('./Indicator/Indicator');
@@ -216,7 +217,7 @@ const Player = () => {
         allSubtitleTracks,
         extraSubtitleTracks,
         selectedExtraSubtitleTrackId,
-        subtitlesMenuProps,
+        subtitlesMenuProps: baseSubtitlesMenuProps, // fork: alass sync, see CUSTOM.md
         liveSyncMenuProps,
         subtitlesLoading,
     } = useSubtitles({
@@ -234,6 +235,7 @@ const Player = () => {
         closeButtonsMenu,
         openLiveSyncMenu,
     });
+    const subtitlesMenuProps = useAlassSync({ player, video, streamingServer, menuProps: baseSubtitlesMenuProps }); // fork: alass sync, see CUSTOM.md
 
     const playingOnExternalDevice = React.useRef(false);
     const skipIntroPopupDismissed = React.useRef(false);

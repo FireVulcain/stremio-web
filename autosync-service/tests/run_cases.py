@@ -1,6 +1,6 @@
 """Run every synthetic case in every mode and compare with expected.json.
 
-python tests/run_cases.py [MEDIA_DIR]
+python tests/run_cases.py [MEDIA_DIR] [VIDEO_NAME]
 """
 
 from __future__ import annotations
@@ -12,18 +12,38 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from autosync.config import load_settings  # noqa: E402
+from autosync.media import probe  # noqa: E402
+from autosync.subs import load_srt, parse_srt  # noqa: E402
 from autosync.pipeline import SyncRequest, VideoSource, run_sync, summary  # noqa: E402
 
 OFFSET_TOLERANCE_MS = 120
 RATIO_TOLERANCE = 0.0005
 
 
+def _embedded_first_pts(settings, video_path: Path) -> int:
+    import subprocess
+    out = subprocess.run([settings.ffmpeg, "-v", "error", "-copyts", "-i", str(video_path), "-map", "0:s:2",
+                          "-f", "srt", "-"], capture_output=True, check=True).stdout.decode()
+    return parse_srt(out)[0].start
+
+
+def _original_first(video_path: Path) -> int:
+    return load_srt(video_path.parent / "track_eng.srt")[0].start
+
+
 def main() -> int:
     media = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / "data" / "test-media"
+    video_name = sys.argv[2] if len(sys.argv) > 2 else "test.mkv"
     expected = json.loads((media / "expected.json").read_text(encoding="utf-8"))
     settings = load_settings()
-    video_path = media / "test.mkv"
+    video_path = media / video_name
     video = VideoSource(url=str(video_path), key=f"test:{video_path.stat().st_mtime}", allow_file=True)
+    # Players start their clock at 0 (pts minus the container start_time), and a
+    # remux may shift every stream. The truth is the embedded English track in
+    # player time, compared with the track_eng.srt the candidates come from.
+    start_ms = probe(settings, str(video_path), allow_file=True).start_ms
+    shift_ms = _embedded_first_pts(settings, video_path) - start_ms - _original_first(video_path)
+    print(f"container start_time {start_ms} ms, embedded track shift {shift_ms} ms in player time")
     failures = 0
     for name, truth in expected.items():
         for mode in ("samples", "window", "full"):
@@ -35,6 +55,7 @@ def main() -> int:
             if abs(correction["ratio"] - truth["ratio"]) > RATIO_TOLERANCE:
                 problems.append(f"ratio {correction['ratio']} != {truth['ratio']:.6f}")
             main_offset = correction["offsetMs"]
+            expected_offset = truth["offsetMs"] + shift_ms
             if "splitAtMs" in truth:
                 if mode == "full":
                     if correction["splits"] < 1:
@@ -46,8 +67,8 @@ def main() -> int:
                 elif mode == "samples" and not report["warnings"]:
                     problems.append("cut not flagged")
                 # window mode: the cut is after the window, nothing to detect.
-            if abs(main_offset - truth["offsetMs"]) > OFFSET_TOLERANCE_MS:
-                problems.append(f"offset {main_offset} != {truth['offsetMs']}")
+            if abs(main_offset - expected_offset) > OFFSET_TOLERANCE_MS:
+                problems.append(f"offset {main_offset} != {expected_offset}")
             status = "OK  " if not problems else "FAIL"
             failures += bool(problems)
             print(f"{status} {name:10s} {mode:8s} {summary(report)} | warnings={len(report['warnings'])} "

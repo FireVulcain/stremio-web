@@ -55,6 +55,7 @@ class SubtitleTrack:
 @dataclass
 class ProbeResult:
     duration_ms: int | None
+    start_ms: int
     subtitles: list[SubtitleTrack]
     has_audio: bool
 
@@ -99,6 +100,7 @@ def probe(settings: Settings, source: str, allow_file: bool = False) -> ProbeRes
             "-show_streams", "-show_format", "-of", "json", source]
     data = json.loads(run(args, settings.timeout_probe_s, "ffprobe").stdout or b"{}")
     duration = data.get("format", {}).get("duration")
+    start_time = data.get("format", {}).get("start_time")
     subtitles: list[SubtitleTrack] = []
     has_audio = False
     for stream in data.get("streams", []):
@@ -122,6 +124,7 @@ def probe(settings: Settings, source: str, allow_file: bool = False) -> ProbeRes
         ))
     return ProbeResult(
         duration_ms=int(float(duration) * 1000) if duration else None,
+        start_ms=int(round(float(start_time) * 1000)) if start_time else 0,
         subtitles=subtitles,
         has_audio=has_audio,
     )
@@ -145,18 +148,26 @@ def choose_reference_track(tracks: list[SubtitleTrack]) -> SubtitleTrack | None:
 
 
 def extract_subtitle_window(settings: Settings, source: str, track: SubtitleTrack, output: Path,
-                            start_ms: int | None, duration_ms: int | None, allow_file: bool = False) -> None:
-    """Extract one subtitle track to SRT, keeping the original timestamps.
+                            start_ms: int | None, duration_ms: int | None, start_time_ms: int = 0,
+                            allow_file: bool = False) -> None:
+    """Extract one subtitle track to SRT, in absolute container time (pts).
 
-    With start_ms, ffmpeg seeks in the input (fast, uses the container index).
-    -copyts keeps absolute times, so windows can be merged without math.
+    - -ss before -i seeks with the container index (fast, partial read).
+    - -copyts keeps absolute timestamps. Without it, MP4 subtitles come back
+      relative to the keyframe ffmpeg landed on, not to -ss (off by up to the
+      keyframe interval).
+    - -to after -i (output option, absolute with -copyts) stops the read at the
+      end of the window. A -t before -i does not stop it when only a subtitle
+      stream is mapped: the whole rest of the file would be read.
+    The caller converts pts to player time (minus the container start_time).
     """
     args = [settings.ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y", *_input_args(source, allow_file)]
     if start_ms is not None and start_ms > 0:
-        args += ["-ss", f"{start_ms / 1000:.3f}"]
+        args += ["-ss", f"{(start_ms + start_time_ms) / 1000:.3f}"]
+    args += ["-copyts", "-i", source, "-map", f"0:{track.index}"]
     if duration_ms is not None:
-        args += ["-t", f"{duration_ms / 1000:.3f}"]
-    args += ["-copyts", "-i", source, "-map", f"0:{track.index}", "-c:s", "srt", "-f", "srt", str(output)]
+        args += ["-to", f"{((start_ms or 0) + start_time_ms + duration_ms) / 1000:.3f}"]
+    args += ["-c:s", "srt", "-f", "srt", str(output)]
     timeout = settings.timeout_full_s if duration_ms is None else settings.timeout_window_s
     run(args, timeout, f"ffmpeg subtitle track {track.index} window {start_ms}+{duration_ms}")
 

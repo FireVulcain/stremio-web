@@ -110,6 +110,15 @@ def _prepare_candidate(settings: Settings, request: SyncRequest, workdir: Path) 
     return cues
 
 
+def _to_player_time(cues: list[subs.Cue], start_time_ms: int) -> list[subs.Cue]:
+    """Container pts to player clock: mpv and HTML5 video start the clock at 0."""
+    if start_time_ms:
+        for cue in cues:
+            cue.start -= start_time_ms
+            cue.end -= start_time_ms
+    return cues
+
+
 def _extract_reference(settings: Settings, request: SyncRequest, probe: media.ProbeResult,
                        track: media.SubtitleTrack, windows: list[tuple[int, int]] | None,
                        workdir: Path, progress: Progress) -> list[subs.Cue]:
@@ -117,21 +126,17 @@ def _extract_reference(settings: Settings, request: SyncRequest, probe: media.Pr
     if windows is None:
         progress("Extraction de la piste de référence complète")
         output = workdir / "reference_full.srt"
-        media.extract_subtitle_window(settings, video.url, track, output, None, None, video.allow_file)
-        return subs.load_srt(output)
+        media.extract_subtitle_window(settings, video.url, track, output, None, None,
+                                      probe.start_ms, video.allow_file)
+        return _to_player_time(subs.load_srt(output), probe.start_ms)
 
     cues: list[subs.Cue] = []
     for number, (start_ms, duration_ms) in enumerate(windows, start=1):
         progress(f"Extraction de la référence, fenêtre {number}/{len(windows)}")
         output = workdir / f"reference_{number}.srt"
-        media.extract_subtitle_window(settings, video.url, track, output, start_ms, duration_ms, video.allow_file)
-        window_cues = subs.load_srt(output)
-        # -copyts should keep absolute times; if the demuxer reset them, shift back.
-        if start_ms > 5000 and window_cues and window_cues[-1].start < duration_ms + 5000:
-            log.warning("window %d came back with relative times, shifting by %d ms", number, start_ms)
-            for cue in window_cues:
-                cue.start += start_ms
-                cue.end += start_ms
+        media.extract_subtitle_window(settings, video.url, track, output, start_ms, duration_ms,
+                                      probe.start_ms, video.allow_file)
+        window_cues = _to_player_time(subs.load_srt(output), probe.start_ms)
         kept = subs.cues_in_range(window_cues, start_ms, start_ms + duration_ms)
         log.info("window %d: %d reference cues", number, len(kept))
         cues.extend(kept)

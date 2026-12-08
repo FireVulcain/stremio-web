@@ -13,6 +13,7 @@ Security model:
 from __future__ import annotations
 
 import asyncio
+import base64
 import gzip
 import hashlib
 import io
@@ -216,7 +217,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return result
 
     async def read_json(request: Request) -> dict:
-        limit = settings.max_subtitle_bytes + 64 * 1024
+        limit = settings.max_subtitle_bytes * 4 // 3 + 64 * 1024
         length = request.headers.get("content-length")
         if length and int(length) > limit:
             raise BadRequest("Requête trop volumineuse.", 413)
@@ -313,8 +314,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise BadRequest("Mode inconnu.")
         video = validate_video(payload.get("video") or {})
         subtitle = payload.get("subtitle") or {}
-        body, sub_url = subtitle.get("body"), subtitle.get("url")
-        if isinstance(body, str) and body:
+        body, body64, sub_url = subtitle.get("body"), subtitle.get("bodyBase64"), subtitle.get("url")
+        if isinstance(body64, str) and body64:
+            # Raw bytes of a dropped file: the charset is detected server side.
+            if len(body64) > settings.max_subtitle_bytes * 4 // 3 + 4:
+                raise BadRequest("Sous-titre trop volumineux.", 413)
+            try:
+                data = base64.b64decode(body64, validate=True)
+            except ValueError as error:
+                raise BadRequest("bodyBase64 invalide.") from error
+            sub_url = None
+        elif isinstance(body, str) and body:
             data = body.encode("utf-8")
             if len(data) > settings.max_subtitle_bytes:
                 raise BadRequest("Sous-titre trop volumineux.", 413)

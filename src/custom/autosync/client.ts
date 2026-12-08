@@ -1,0 +1,151 @@
+// Fork addition: subtitle sync with the local alass service. See CUSTOM.md.
+
+import type { AlassMode } from './settings';
+import type { VideoTarget } from './resolveVideo';
+
+export type CandidateSubtitle =
+    { url: string, name?: string } |
+    { bodyBase64: string, name?: string };
+
+export type SyncPayload = {
+    video: VideoTarget,
+    subtitle: CandidateSubtitle,
+    mode: AlassMode,
+    options?: {
+        sampleMinutes?: number,
+        windowMinutes?: number,
+    },
+};
+
+export type SyncReport = {
+    mode: AlassMode,
+    method: 'subtitles' | 'audio',
+    correction: {
+        ratio: number,
+        ratioLabel: string | null,
+        offsetMs: number,
+        splits: number,
+    },
+    warnings: string[],
+    cached?: boolean,
+    elapsedS: number,
+};
+
+export type Job = {
+    jobId: string,
+    status: 'queued' | 'running' | 'done' | 'error',
+    step: string,
+    error?: string,
+    result?: {
+        summary: string,
+        srtUrl: string,
+        report: SyncReport,
+    },
+};
+
+export class ServiceError extends Error {}
+
+const POLL_INTERVAL_MS = 1000;
+const REQUEST_TIMEOUT_MS = 10000;
+// A full analysis of a remote file can take a long time; the service has its own timeouts.
+const JOB_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+
+const request = async <T>(base: string, path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort);
+    try {
+        const response = await fetch(`${base.replace(/\/$/, '')}${path}`, {
+            ...init,
+            mode: 'cors',
+            credentials: 'omit',
+            signal: controller.signal,
+        });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new ServiceError(typeof body.error === 'string' ? body.error : `Erreur ${response.status}`);
+        }
+        return body as T;
+    } catch (error) {
+        if (error instanceof ServiceError) {
+            throw error;
+        }
+        if (signal?.aborted) {
+            throw error;
+        }
+        throw new ServiceError('Service de synchro injoignable. Est-il lancé ?');
+    } finally {
+        clearTimeout(timeout);
+        signal?.removeEventListener('abort', abort);
+    }
+};
+
+export const checkHealth = async (base: string): Promise<boolean> => {
+    try {
+        const health = await request<{ ok: boolean }>(base, '/health');
+        return health.ok === true;
+    } catch {
+        return false;
+    }
+};
+
+export const startSync = (base: string, payload: SyncPayload, signal?: AbortSignal) => {
+    return request<Job>(base, '/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    }, signal);
+};
+
+const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        reject(new DOMException('Aborted', 'AbortError'));
+    }, { once: true });
+});
+
+export const waitForJob = async (base: string, job: Job, onStep: (step: string) => void, signal?: AbortSignal): Promise<Job> => {
+    const deadline = Date.now() + JOB_TIMEOUT_MS;
+    let current = job;
+    while (current.status === 'queued' || current.status === 'running') {
+        onStep(current.step);
+        if (Date.now() > deadline) {
+            throw new ServiceError('La synchro prend trop de temps.');
+        }
+        await sleep(POLL_INTERVAL_MS, signal);
+        current = await request<Job>(base, `/jobs/${encodeURIComponent(current.jobId)}`, {}, signal);
+    }
+    if (current.status === 'error') {
+        throw new ServiceError(current.error ?? 'Échec de la synchro.');
+    }
+    return current;
+};
+
+const toBase64 = (buffer: ArrayBuffer) => {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(binary);
+};
+
+type TrackLike = {
+    url?: string | null,
+    fallbackUrl?: string | null,
+    buffer?: ArrayBuffer,
+    label?: string | null,
+    filename?: string,
+};
+
+export const candidateFromTrack = (track: TrackLike): CandidateSubtitle | null => {
+    const name = track.filename ?? track.label ?? undefined;
+    if (track.buffer instanceof ArrayBuffer) {
+        return { bodyBase64: toBase64(track.buffer), name };
+    }
+    // fallbackUrl is the original addon URL when the player rewrote url through the streaming server.
+    const url = [track.fallbackUrl, track.url].find((value) => typeof value === 'string' && /^https?:\/\//i.test(value));
+    return url ? { url, name } : null;
+};

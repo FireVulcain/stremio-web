@@ -71,7 +71,7 @@ Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` éga
   ```json
   {
     "video": {"url": "...", "streamUrl": "...", "streamingServerUrl": "http://127.0.0.1:11470", "key": "..."},
-    "subtitle": {"url": "..."} ou {"body": "...", "name": "fichier.srt"},
+    "subtitle": {"url": "..."} ou {"bodyBase64": "...", "name": "fichier.srt"} ou {"body": "..."},
     "mode": "samples",
     "options": {"sampleMinutes": 4, "samplePositions": [0.05, 0.48, 0.85], "windowMinutes": 15}
   }

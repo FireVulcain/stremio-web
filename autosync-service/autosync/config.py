@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 SERVICE_DIR = Path(__file__).resolve().parent.parent
-VERSION = "1"
+VERSION = "2"
 
 # The service only ever listens on the loopback interface. This is not a setting.
 HOST = "127.0.0.1"
