@@ -1,0 +1,229 @@
+# Fork addition (see CUSTOM.md): daily rebase of `autosync` on upstream, build,
+# and release "latest" with webui.zip, version.json and a provenance attestation.
+#
+# Two jobs, so that no third-party code runs with write access:
+#   build    contents: read. Rebases, installs, builds, tests. A rebase
+#            conflict fails the run here: nothing is pushed or published.
+#   publish  contents: write, id-token: write, attestations: write. Runs no
+#            dependency code: pushes the rebased branch, attests the files,
+#            replaces the "latest" release.
+#
+# Scheduled workflows run from the default branch of the repository: make
+# `autosync` the default branch of the fork, and enable Actions on the fork.
+
+name: Autosync release
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Publier même si rien n'a changé"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: autosync-release
+  cancel-in-progress: false
+
+env:
+  BRANCH: autosync
+  UPSTREAM_URL: https://github.com/Stremio/stremio-web.git
+  UPSTREAM_BRANCH: development
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      changed: ${{ steps.rebase.outputs.changed }}
+      before: ${{ steps.rebase.outputs.before }}
+      commit: ${{ steps.rebase.outputs.commit }}
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Rebase on upstream
+        id: rebase
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          before="$(git rev-parse HEAD)"
+          echo "before=$before" >> "$GITHUB_OUTPUT"
+          if ! git rebase "upstream/$UPSTREAM_BRANCH"; then
+            git status --short | sed 's/^/  /'
+            git rebase --abort
+            echo "::error::Conflit au rebase de $BRANCH sur upstream/$UPSTREAM_BRANCH. Rien n'est publié. Rebaser à la main (voir CUSTOM.md)."
+            exit 1
+          fi
+          commit="$(git rev-parse HEAD)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "upstream=$(git rev-parse "upstream/$UPSTREAM_BRANCH")" >> "$GITHUB_OUTPUT"
+          echo "Rebased $before -> $commit (tree $tree)"
+          # Same tree as the published build: nothing to do, unless forced.
+          published=""
+          if gh release download latest --repo "$GITHUB_REPOSITORY" --pattern version.json --output published.json 2>/dev/null; then
+            published="$(jq -r '.tree // empty' published.json)"
+          fi
+          if [ "$published" = "$tree" ] && [ "$FORCE" != "true" ]; then
+            echo "Published build already has tree $tree: nothing to publish."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install pnpm
+        if: steps.rebase.outputs.changed == 'true'
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 11.8.0
+          run_install: false
+
+      - name: Setup node
+        if: steps.rebase.outputs.changed == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: "pnpm"
+
+      - name: Install, build, test, lint
+        if: steps.rebase.outputs.changed == 'true'
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm test
+          pnpm lint
+
+      - name: Setup Python
+        if: steps.rebase.outputs.changed == 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Service unit tests
+        if: steps.rebase.outputs.changed == 'true'
+        working-directory: autosync-service
+        run: |
+          python -m pip install --disable-pip-version-check -q -r requirements.txt
+          python -m unittest tests.test_align
+
+      - name: Package
+        id: package
+        if: steps.rebase.outputs.changed == 'true'
+        env:
+          COMMIT: ${{ steps.rebase.outputs.commit }}
+          TREE: ${{ steps.rebase.outputs.tree }}
+          UPSTREAM: ${{ steps.rebase.outputs.upstream }}
+          BEFORE: ${{ steps.rebase.outputs.before }}
+        run: |
+          mkdir dist
+          (cd build && zip -q -r -X ../dist/webui.zip .)
+          version="$(jq -r .version package.json)-autosync.$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          jq -n \
+            --arg version "$version" \
+            --arg commit "$COMMIT" \
+            --arg tree "$TREE" \
+            --arg upstream "$UPSTREAM" \
+            --arg sha256 "$(sha256sum dist/webui.zip | cut -d' ' -f1)" \
+            --arg builtAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{version: $version, commit: $commit, tree: $tree, upstream: $upstream, sha256: $sha256, builtAt: $builtAt, run: $run}' \
+            > dist/version.json
+          cat dist/version.json
+          # Rebased commits for the publish job (prerequisites: the branch as it was).
+          if [ "$BEFORE" != "$COMMIT" ]; then
+            git bundle create dist/autosync.bundle "HEAD" "^$BEFORE"
+          fi
+
+      - name: Upload
+        if: steps.rebase.outputs.changed == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: autosync-release
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download
+        uses: actions/download-artifact@v8
+        with:
+          name: autosync-release
+          path: dist
+
+      - name: Push rebased branch
+        env:
+          # GITHUB_TOKEN cannot push commits that change .github/workflows (upstream
+          # does now and then). AUTOSYNC_PUSH_TOKEN, if set, is a fine-grained token
+          # limited to this repository with Contents and Workflows write.
+          PUSH_TOKEN: ${{ secrets.AUTOSYNC_PUSH_TOKEN || github.token }}
+          BEFORE: ${{ needs.build.outputs.before }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          if [ "$BEFORE" = "$COMMIT" ]; then
+            echo "Branch unchanged."
+            exit 0
+          fi
+          git fetch dist/autosync.bundle HEAD
+          test "$(git rev-parse FETCH_HEAD)" = "$COMMIT"
+          url="https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if ! git push --force-with-lease="refs/heads/$BRANCH:$BEFORE" "$url" "$COMMIT:refs/heads/$BRANCH"; then
+            echo "::error::Push de $BRANCH refusé. Si upstream a modifié .github/workflows, ajouter le secret AUTOSYNC_PUSH_TOKEN (token fine-grained, ce dépôt seulement, Contents + Workflows en écriture). Si la branche a bougé pendant le build, relancer. Rien n'est publié."
+            exit 1
+          fi
+
+      - name: Attest build provenance
+        id: attest
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: |
+            dist/webui.zip
+            dist/version.json
+
+      - name: Replace release "latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          VERSION: ${{ needs.build.outputs.version }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE" dist/attestation.sigstore.json
+          notes="Build $VERSION de la branche $BRANCH ($COMMIT), rebasée sur $UPSTREAM_BRANCH d'upstream.
+          Provenance : gh attestation verify webui.zip --repo $GITHUB_REPOSITORY"
+          gh release delete latest --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
+          gh release create latest --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
+            --title "Stremio web autosync $VERSION" --notes "$notes" --latest \
+            dist/webui.zip dist/version.json dist/attestation.sigstore.json

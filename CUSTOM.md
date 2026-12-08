@@ -10,6 +10,7 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 ## Fichiers propres au fork
 
 - `CUSTOM.md`
+- `.github/workflows/autosync-release.yml` : rebase quotidien, build et release `latest`.
 - `autosync-service/` : service Python local (ffmpeg + alass). Voir son README.
 - `src/custom/autosync/` : UI et client web.
   - `useAlassSync.ts` : hook qui enveloppe les props du menu sous-titres et ajoute `alassSync`.
@@ -48,3 +49,44 @@ Réappliquer les lignes ci-dessus à la main. Si upstream renomme `useSubtitles`
 `subtitlesMenuProps`, `onExtraSubtitlesTrackSelected`,
 `onExtraSubtitlesDelayChanged` ou `extraSubtitlesTracks`, adapter
 `src/custom/autosync/useAlassSync.ts`.
+
+## Action quotidienne (`autosync-release.yml`)
+
+Chaque jour à 04:17 UTC, ou à la main (Actions, "Autosync release", Run workflow,
+option "Publier même si rien n'a changé") :
+
+1. **build** (lecture seule) : rebase de `autosync` sur `upstream/development`.
+   En cas de conflit, le run échoue et rien n'est poussé ni publié. Si l'arbre
+   obtenu est celui de la release en place, le run s'arrête là. Sinon :
+   `pnpm install`, `pnpm build`, `pnpm test`, `pnpm lint`, tests unitaires du
+   service, puis `webui.zip` (contenu de `build/`) et `version.json`
+   (`version`, `commit`, `tree`, `upstream`, `sha256` du zip, `builtAt`, `run`).
+2. **publish** (écriture, sans exécuter de code de dépendance) : push forcé de la
+   branche rebasée (`--force-with-lease` sur l'ancienne tête), attestation de
+   provenance (`actions/attest-build-provenance`) de `webui.zip` et
+   `version.json`, puis remplacement de la release `latest` avec ces deux fichiers
+   et le bundle d'attestation `attestation.sigstore.json`.
+
+Vérification d'un téléchargement :
+
+```powershell
+gh attestation verify webui.zip --repo FireVulcain/stremio-web
+```
+
+À faire une fois sur le fork (réglages GitHub) :
+
+- Actions activées sur le fork (onglet Actions, accepter l'activation des workflows).
+- `autosync` comme branche par défaut : les workflows planifiés ne partent que de
+  la branche par défaut.
+- Désactiver "GitHub Pages Cleanup" (planifié chaque semaine, il échoue sans
+  branche `gh-pages`). "Build" et "Publish GitHub Pages" ne partent que sur
+  `development` et ne gênent pas ; "Release" n'est pas déclenché par les releases
+  créées par l'Action.
+- Si le push de la branche rebasée est refusé (GITHUB_TOKEN ne peut pas pousser
+  des commits qui modifient `.github/workflows`), créer un token fine-grained
+  limité à ce dépôt, permissions Contents et Workflows en écriture, et l'ajouter
+  en secret `AUTOSYNC_PUSH_TOKEN`.
+
+Après un rebase par l'Action, la branche locale `autosync` a divergé : la
+remettre à niveau avec `git fetch origin` puis `git rebase origin/autosync` (ou
+`git reset --hard origin/autosync` s'il n'y a rien de local).
