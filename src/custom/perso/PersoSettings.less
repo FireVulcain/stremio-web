@@ -1,0 +1,23 @@
+// Fork addition: text fields of the "Autosync / perso" settings, in the look
+// of the upstream Settings fields (stream presets). See CUSTOM.md.
+
+@field-height: 3rem;
+
+.list-field {
+    width: 100%;
+    height: @field-height;
+    padding: 0 1.25rem;
+    border-radius: @field-height;
+    border: var(--focus-outline-size) solid transparent;
+    background-color: var(--surface-background-color);
+    color: var(--foreground-color-primary);
+    cursor: text;
+
+    &::placeholder {
+        color: var(--color-placeholder-text);
+    }
+
+    &:focus {
+        border-color: var(--foreground-color-primary);
+    }
+}

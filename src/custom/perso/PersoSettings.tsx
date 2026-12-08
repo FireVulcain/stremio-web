@@ -1,17 +1,65 @@
 // Fork addition: "Autosync / perso" group of Settings > Player. See CUSTOM.md.
 
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { MultiselectMenu } from 'stremio/components';
+import { MultiselectMenu, TextInput, Toggle } from 'stremio/components';
 import { Group, Row } from 'stremio/routes/Settings/components';
-import { loadSettings, saveVideoScale, VIDEO_SCALE_LABELS, VIDEO_SCALES } from './settings';
+import { formatList, loadSettings, parseList, saveSettings, saveVideoScale, VIDEO_SCALE_LABELS, VIDEO_SCALES } from './settings';
 import type { VideoScale } from './settings';
 import { formatSpeed, readDefaultSpeed, sessionStore } from './speed';
+import styles from './PersoSettings.less';
+
+type ListKey = 'audioBlacklist' | 'audioPreferred' | 'audioMarkers';
+
+type ListFieldProps = {
+    list: string[],
+    placeholder: string,
+    label: string,
+    onSave: (list: string[]) => void,
+};
+
+// A comma-separated list, saved when the field loses focus or on Enter.
+const ListField = ({ list, placeholder, label, onSave }: ListFieldProps) => {
+    const [text, setText] = useState(() => formatList(list));
+
+    useEffect(() => {
+        setText(formatList(list));
+    }, [list]);
+
+    const save = useCallback(() => {
+        const parsed = parseList(text);
+        onSave(parsed);
+        setText(formatList(parsed));
+    }, [text, onSave]);
+
+    return (
+        <TextInput
+            className={styles['list-field']}
+            value={text}
+            placeholder={placeholder}
+            aria-label={label}
+            onChange={(event: React.ChangeEvent<HTMLInputElement>) => setText(event.target.value)}
+            onBlur={save}
+            onSubmit={save}
+        />
+    );
+};
 
 const PersoSettings = () => {
     const { t } = useTranslation();
-    const [videoScale, setVideoScale] = useState<VideoScale>(() => loadSettings().videoScale);
+    const [settings, setSettings] = useState(() => loadSettings());
+    const { videoScale } = settings;
     const startSpeed = useMemo(() => readDefaultSpeed(sessionStore()), []);
+
+    const update = useCallback((changes: Parameters<typeof saveSettings>[0]) => {
+        saveSettings(changes);
+        setSettings(loadSettings());
+    }, []);
+
+    const saveList = useMemo(() => {
+        const save = (key: ListKey) => (list: string[]) => update({ [key]: list });
+        return { audioBlacklist: save('audioBlacklist'), audioPreferred: save('audioPreferred'), audioMarkers: save('audioMarkers') };
+    }, [update]);
 
     const videoScaleSelect = useMemo(() => ({
         options: VIDEO_SCALES.map((scale) => ({ value: scale, label: t(VIDEO_SCALE_LABELS[scale]) })),
@@ -20,9 +68,14 @@ const PersoSettings = () => {
         onSelect: (value: VideoScale) => {
             if (!VIDEO_SCALES.includes(value)) return;
             saveVideoScale(value);
-            setVideoScale(value);
+            setSettings(loadSettings());
         },
     }), [videoScale, t]);
+
+    const audioAutoToggle = useMemo(() => ({
+        checked: settings.audioAuto,
+        onClick: () => update({ audioAuto: !settings.audioAuto }),
+    }), [settings.audioAuto, update]);
 
     return (
         <Group title={'Autosync / perso'}>
@@ -40,6 +93,40 @@ const PersoSettings = () => {
                 description={'Celle de mpv.conf (speed=), relevée à la première vidéo après le lancement de Stremio. Chaque vidéo démarre à cette vitesse ; un changement à la main ne passe pas à la suivante.'}
             >
                 {startSpeed !== null ? `${formatSpeed(startSpeed)}x` : 'Lue à la première vidéo'}
+            </Row>
+            <Row
+                rowId={'persoAudioAuto'}
+                label={'Piste audio automatique'}
+                description={'À chaque vidéo : une langue préférée, sinon la langue audio de Stremio (réglage Audio plus haut), sinon la première piste hors liste noire. Jamais une langue de la liste noire. Un choix à la main vaut pour la vidéo en cours seulement.'}
+            >
+                <Toggle aria-label={'Piste audio automatique'} {...audioAutoToggle} />
+            </Row>
+            <Row
+                rowId={'persoAudioBlacklist'}
+                label={'Langues exclues'}
+                description={'Codes ou noms de langue, séparés par des virgules (rus, ukr). Si toutes les pistes sont exclues, le choix de Stremio reste et un message le signale.'}
+                control={'wide'}
+                stackOnPhone={true}
+            >
+                <ListField list={settings.audioBlacklist} placeholder={'aucune'} label={'Langues exclues'} onSave={saveList.audioBlacklist} />
+            </Row>
+            <Row
+                rowId={'persoAudioPreferred'}
+                label={'Langues préférées'}
+                description={'Dans l\'ordre : la première présente l\'emporte (ex. jpn, kor, eng). Vide : la langue audio de Stremio décide.'}
+                control={'wide'}
+                stackOnPhone={true}
+            >
+                <ListField list={settings.audioPreferred} placeholder={'aucune'} label={'Langues préférées'} onSave={saveList.audioPreferred} />
+            </Row>
+            <Row
+                rowId={'persoAudioMarkers'}
+                label={'Marqueurs de doublage russe'}
+                description={'Une piste sans langue (« und ») est prise pour du russe si son titre contient du cyrillique ou un de ces mots (mot entier, casse ignorée).'}
+                control={'wide'}
+                stackOnPhone={true}
+            >
+                <ListField list={settings.audioMarkers} placeholder={'aucun'} label={'Marqueurs de doublage russe'} onSave={saveList.audioMarkers} />
             </Row>
         </Group>
     );
