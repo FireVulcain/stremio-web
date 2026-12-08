@@ -13,7 +13,11 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 SERVICE_DIR = Path(__file__).resolve().parent.parent
-VERSION = "3"
+VERSION = "4"
+# Contract between the web UI and this service (routes, payloads, job fields).
+# Bumped on any incompatible change; the UI checks it in /health
+# (src/custom/autosync/client.ts, SERVICE_API_VERSION).
+API_VERSION = 2
 
 # The service only ever listens on the loopback interface. This is not a setting.
 HOST = "127.0.0.1"
@@ -44,6 +48,14 @@ class Settings:
         "http://localhost:11470",
     ])
     data_dir: str = str(SERVICE_DIR / "data")
+    # Rotating logs; empty means data_dir/logs.
+    log_dir: str = ""
+    # Web UI served by this same process for the desktop shell (launcher):
+    # the folder of a verified build, served on 127.0.0.1:ui_port to the Host
+    # ui_host only. Empty: no UI server.
+    ui_root: str = ""
+    ui_port: int = 80
+    ui_host: str = "local.strem.io"
 
     # Sampling mode: several short windows spread over the video. The first
     # length is tried first; the next ones only when the result is not
@@ -60,6 +72,17 @@ class Settings:
     # In auto, over auto_full_max_bytes, a reference track indexed in the Cues
     # still gets the full analysis when its targeted read is estimated under this.
     auto_full_max_targeted_s: int = 600
+    # auto mode, text reference: progressive calibration (progressive.py).
+    # Windows of this length (doubled once when their offset is not trusted),
+    # this far apart, the scene being played first.
+    progressive_window_s: int = 60
+    progressive_spacing_s: int = 360
+    # Offset search of the first window, which has no neighbour to bound it.
+    first_max_shift_s: int = 600
+    # A result that changes cues within this horizon after the player position
+    # is published at once; other changes at most every interim_min_interval_s.
+    interim_horizon_s: int = 600
+    interim_min_interval_s: int = 30
     # Samples that disagree, without a full analysis: extra windows to locate
     # the cuts, within this read budget, until a cut is known to about this.
     cut_search_max_bytes: int = 4_000_000_000
@@ -75,6 +98,9 @@ class Settings:
     index_backoff_s: float = 1.0
     index_timeout_s: int = 20
     index_coalesce_bytes: int = 65_536
+    # Reference timings from the Matroska Cues alone (start and CueDuration of each
+    # block), without reading the blocks: no request per cue.
+    index_timings_only: bool = True
     index_max_cues_bytes: int = 32_000_000
     # Used to choose between a targeted and a complete read when nothing was measured yet.
     assumed_throughput_bytes_per_s: int = 30_000_000

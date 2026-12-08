@@ -437,6 +437,25 @@ def _parse_block(buf: bytes, number: int) -> tuple[bytes, int | None] | None:
     return body[k + 3:], duration
 
 
+TIMING_TEXT = "-"
+
+
+def timings(index: MkvIndex, track: TrackIndex, start_ms: int | None, end_ms: int | None) -> list[subs.Cue] | None:
+    """Cues of the track with a start in [start_ms, end_ms) (container time), from the
+    index alone: start and CueDuration of every block, text left out. Alignment
+    only uses the timings, so no block needs to be read. None when a point has no
+    duration (then the blocks are read: read_cues)."""
+    if any(point[1] is None for point in track.points):
+        return None
+    unit_ms = index.scale / 1_000_000
+    cues = []
+    for time, duration, _, _ in track.points:
+        start = round(time * unit_ms)
+        if (start_ms is None or start >= start_ms) and (end_ms is None or start < end_ms) and duration > 0:
+            cues.append(subs.Cue(start, start + round(duration * unit_ms), TIMING_TEXT))
+    return cues
+
+
 def read_cues(reader, index: MkvIndex, track: TrackIndex, start_ms: int | None, end_ms: int | None,
               coalesce_bytes: int, on_read=None) -> list[subs.Cue]:
     """Cues of the track with a start in [start_ms, end_ms) (container time), read block by block."""

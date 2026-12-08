@@ -13,10 +13,10 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 - `.github/workflows/autosync-release.yml` : rebase quotidien, build et release `latest`.
 - `autosync-service/` : service Python local (ffmpeg + alass). Voir son README.
 - `src/custom/autosync/` : UI et client web.
-  - `useAlassSync.ts` : hook qui enveloppe les props du menu sous-titres et ajoute `alassSync`.
+  - `useAlassSync.ts` : hook qui enveloppe les props du menu sous-titres et ajoute `alassSync`. Il envoie la position de lecture au service (au départ, à chaque saut, toutes les 15 s) et applique les résultats intermédiaires du calage progressif (« partiel N ») au fil de l'eau.
   - `AlassSync.tsx`, `AlassSync.less` : bouton "Synchro auto (alass)" et sélecteur de mode.
-  - `client.ts` : appels au service (`/health`, `/sync`, `/jobs`), lecture du sous-titre candidat.
-  - `srtTiming.ts` : compare les horodatages du résultat définitif à ceux du provisoire (pas de rechargement s'ils sont identiques à 50 ms près).
+  - `client.ts` : appels au service (`/health` avec contrôle de `apiVersion`, `/sync`, `/jobs`, `/jobs/<id>/position`), lecture du sous-titre candidat.
+  - `srtTiming.ts` : compare les horodatages de chaque nouveau résultat à ceux du dernier appliqué (pas de rechargement s'ils sont identiques à 50 ms près).
   - `resolveVideo.ts` : recalcule l'URL réellement lue par le player (stremio-video ne l'expose pas).
   - `settings.ts` : URL du service et mode, dans `localStorage` (clé `autosyncAlass`).
 

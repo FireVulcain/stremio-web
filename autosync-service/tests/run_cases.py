@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from autosync.config import load_settings  # noqa: E402
 from autosync.media import probe  # noqa: E402
 from autosync.subs import load_srt, parse_srt  # noqa: E402
+from autosync import progressive  # noqa: E402
+from autosync.progressive import Position  # noqa: E402
 from autosync.pipeline import SyncRequest, VideoSource, run_sync, summary  # noqa: E402
 
 OFFSET_TOLERANCE_MS = 120
@@ -58,14 +60,14 @@ def main() -> int:
             main_offset = correction["offsetMs"]
             expected_offset = truth["offsetMs"] + shift_ms
             if "splitAtMs" in truth:
-                if mode in ("full", "auto"):
+                if mode == "full":
                     if correction["splits"] < 1:
                         problems.append("cut not found")
                     # The first segment carries the starting offset.
                     main_offset = correction["segments"][0]["offset_ms"]
                     if report["warnings"]:
                         problems.append("full output still inconsistent")
-                elif mode == "samples":
+                elif mode in ("samples", "auto"):
                     # Without the full analysis: correction by zones, the cut located
                     # with extra windows (see run_zone_cases.py for several cuts).
                     cuts = report.get("cuts") or []
@@ -77,48 +79,47 @@ def main() -> int:
             if abs(main_offset - expected_offset) > OFFSET_TOLERANCE_MS:
                 problems.append(f"offset {main_offset} != {expected_offset}")
             stages = [stage["name"] for stage in report["stages"]]
-            if mode == "auto":
-                expected_stages = ["samples-2", "full"] if "splitAtMs" in truth else ["samples-2"]
-                if stages != expected_stages:
-                    problems.append(f"stages {stages} != {expected_stages}")
+            if mode == "auto" and stages != ["zones"]:
+                # Progressive calibration; the full analysis only if its zones are unreliable.
+                problems.append(f"stages {stages} != ['zones']")
             status = "OK  " if not problems else "FAIL"
             failures += bool(problems)
             print(f"{status} {name:10s} {mode:8s} {summary(report)} | warnings={len(report['warnings'])} "
                   f"| {'>'.join(stages)} | {report['read']['bytes'] / 1048576:.1f} MiB | {report['elapsedS']} s {'; '.join(problems)}")
-    # Size guard: above auto_full_max_bytes, a track that cannot be read through
-    # the index gets no full analysis: zones with the cut located.
-    guarded = dataclasses.replace(settings, auto_full_max_bytes=1_000_000, index_read=False)
+    # auto without the index (ffmpeg windows): the same progressive calibration,
+    # the player at 1 min; the scene result comes first, through `interim`.
+    plain = dataclasses.replace(settings, index_read=False)
+    interims = []
     with tempfile.TemporaryDirectory() as workdir:
-        request = SyncRequest(video=video, subtitle=(media / "cut.srt").read_bytes(), mode="auto")
-        report, _ = run_sync(guarded, request, Path(workdir), Path(workdir) / "refs")
+        request = SyncRequest(video=video, subtitle=(media / "cut.srt").read_bytes(), mode="auto",
+                              position=Position(60_000, playing=False))
+        report, _ = run_sync(plain, request, Path(workdir), Path(workdir) / "refs",
+                             interim=lambda temp, srt, reason: interims.append((reason, temp)))
     stages = [stage["name"] for stage in report["stages"]]
-    guard_ok = stages == ["samples-2", "zones"] and len(report.get("cuts") or []) == 1
-    failures += not guard_ok
-    print(f"{'OK  ' if guard_ok else 'FAIL'} size guard: {'>'.join(stages)} | {report['warnings']}")
+    reasons = [reason for reason, _ in interims]
+    ok = stages == ["zones"] and len(report.get("cuts") or []) == 1 and reasons[:1] == ["scene"]         and report["timeline"]["firstS"] <= report["timeline"]["totalS"]
+    failures += not ok
+    print(f"{'OK  ' if ok else 'FAIL'} ffmpeg windows: {'>'.join(stages)} | interim {reasons} | "
+          f"timeline {report['timeline']} | {report['warnings']}")
 
-    # Same size, track indexed: the estimated time decides. Under the limit, zones
-    # give the provisional result, then the full analysis read through the index
-    # replaces it. Over the limit, zones only, as with the size guard.
-    for limit, expected in ((600, ["samples-2", "zones", "full"]), (0, ["samples-2", "zones"])):
-        timed = dataclasses.replace(settings, auto_full_max_bytes=1_000_000, auto_full_max_targeted_s=limit)
-        temporary = []
-        steps = []
-        with tempfile.TemporaryDirectory() as workdir:
-            request = SyncRequest(video=video, subtitle=(media / "cut.srt").read_bytes(), mode="auto")
-            report, _ = run_sync(timed, request, Path(workdir), Path(workdir) / "refs",
-                                 lambda step, stage=None, eta_s=None: steps.append((step, stage, eta_s)),
-                                 lambda temp, srt: temporary.append((temp, srt)))
-        stages = [stage["name"] for stage in report["stages"]]
-        plan = report.get("autoFull") or {}
-        etas = [eta for _, _, eta in steps if eta is not None]
-        ok = stages == expected and plan.get("by") == "time"
-        if limit:
-            ok = ok and len(temporary) == 1 and temporary[0][0].get("provisional") and                 temporary[0][0]["stage"] == "zones" and bool(etas) and report["fullRead"]["method"] == "targeted"
-        else:
-            ok = ok and not temporary and plan.get("run") is False
-        failures += not ok
-        print(f"{'OK  ' if ok else 'FAIL'} time guard {limit} s: {'>'.join(stages)} | estimate {plan.get('estimateS')} s"
-              f" | provisional {[summary(t) for t, _ in temporary]} | eta {etas[:3]} | {report['warnings']}")
+    # Zones still unreliable at the end: the full analysis runs when the time
+    # guard allows it (indexed track, estimate under the limit), else a warning.
+    original = progressive.Engine.unreliable
+    progressive.Engine.unreliable = lambda self, result: ["cutImprecise"]
+    try:
+        for limit, expected in ((600, ["zones", "full"]), (0, ["zones"])):
+            timed = dataclasses.replace(settings, auto_full_max_bytes=1_000_000, auto_full_max_targeted_s=limit)
+            with tempfile.TemporaryDirectory() as workdir:
+                request = SyncRequest(video=video, subtitle=(media / "cut.srt").read_bytes(), mode="auto")
+                report, _ = run_sync(timed, request, Path(workdir), Path(workdir) / "refs")
+            stages = [stage["name"] for stage in report["stages"]]
+            plan = report.get("autoFull") or {}
+            ok = stages == expected and plan.get("by") == "time" and (bool(limit) or bool(report["warnings"]))
+            failures += not ok
+            print(f"{'OK  ' if ok else 'FAIL'} unreliable zones, limit {limit} s: {'>'.join(stages)} | estimate "
+                  f"{plan.get('estimateS')} s | {report['warnings']}")
+    finally:
+        progressive.Engine.unreliable = original
     print("all passed" if failures == 0 else f"{failures} failure(s)")
     return 1 if failures else 0
 

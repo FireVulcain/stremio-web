@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import align, audio, media, mkvindex, subs, zones
+from . import align, audio, media, mkvindex, progressive, subs, zones
 from .config import VERSION, Settings
 
 log = logging.getLogger("autosync.pipeline")
@@ -67,6 +67,8 @@ class SyncRequest:
     # Per job, shared by the stage requests (dataclasses.replace keeps the same
     # dict): range reader, Matroska index, measured throughput, decisions.
     index_state: dict = field(default_factory=dict, compare=False, repr=False)
+    # Player position, updated by the UI while the job runs (auto mode).
+    position: progressive.Position | None = field(default=None, compare=False, repr=False)
 
     def resolved(self, settings: Settings) -> "SyncRequest":
         if self.mode not in MODES:
@@ -110,9 +112,9 @@ def _hash(data: bytes) -> str:
 # the current analysis ("samples-2", "samples-4", "window", "zones", "full") when
 # it changes; eta_s is the estimated time left for that analysis, when known.
 Progress = Callable[..., None]
-# provisional(report, srt): a first result to apply while a long full analysis
-# runs; the final result replaces it.
-Provisional = Callable[[dict, str], None]
+# interim(report, srt, reason): a result to apply while the job goes on
+# (reason: scene, seek, progress, ahead, beforeFull); the final result replaces it.
+Interim = Callable[[dict, str, str], None]
 
 
 def _plan_windows(mode: str, duration_ms: int | None, request: SyncRequest) -> list[tuple[int, int]] | None:
@@ -212,6 +214,11 @@ def _index_read(settings: Settings, request: SyncRequest, indexed, start_ms: int
                 end_ms: int | None, on_read=None) -> tuple[list[subs.Cue], media.ReadStats] | None:
     """Cues in [start_ms, end_ms) of container time through the index, or None if the server refuses."""
     reader, index, entry = indexed
+    if settings.index_timings_only:
+        cues = mkvindex.timings(index, entry, start_ms, end_ms)
+        if cues is not None:
+            request.index_state["timingReads"] = request.index_state.get("timingReads", 0) + 1
+            return cues, media.ReadStats()
     before = (reader.counters.bytes, reader.counters.requests)
     try:
         cues = mkvindex.read_cues(reader, index, entry, start_ms, end_ms, settings.index_coalesce_bytes, on_read)
@@ -376,29 +383,6 @@ def _stage_label(name: str, minutes: float | None, request: SyncRequest) -> str:
     return f"Extraits ({len(request.sample_positions)} × {_format_minutes(minutes)} min)"
 
 
-def _auto_kind(settings: Settings, request: SyncRequest, reference_cache: Path,
-               progress: Progress) -> tuple[str, int | None, media.ProbeResult | None]:
-    """For auto: which reference the video gives ("subtitles" or "audio"), its size,
-    and the probe when one was needed (handed over to the first stage).
-
-    Audio samples are not reliable on real films (music and noise around 3 short
-    windows mislead the voice detection), so auto plans the full analysis
-    directly when the reference is the audio.
-    """
-    first = dataclasses.replace(request, mode="samples", sample_minutes=request.sample_minutes_steps[0])
-    for cached in (first, dataclasses.replace(request, mode="full")):
-        meta_path = reference_cache / f"{cached.reference_key()}.json"
-        if meta_path.is_file():
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            return meta["method"], meta.get("sizeBytes"), None
-    progress("Analyse de la vidéo")
-    probe = media.probe(settings, request.video.url, request.video.allow_file)
-    track = None
-    if request.reference_kind != "audio":
-        track = media.choose_reference_track(probe.subtitles, request.exclude_reference_languages)
-    return ("subtitles" if track is not None else "audio"), probe.size_bytes, probe
-
-
 def _reference(settings: Settings, request: SyncRequest, workdir: Path, reference_cache: Path,
                progress: Progress, label: str, probe: media.ProbeResult | None = None) -> tuple[dict, dict, dict]:
     """Return (reference, meta, what was read for it).
@@ -432,11 +416,13 @@ def _reference(settings: Settings, request: SyncRequest, workdir: Path, referenc
         if track is not None:
             log.info("reference track: %s", track.describe())
             index_before = request.index_state.get("indexReads", media.ReadStats()).seeks
+            timings_before = request.index_state.get("timingReads", 0)
             reference, reads = _extract_reference(settings, request, probe, track, windows, workdir, progress, label)
             index_requests = request.index_state.get("indexReads", media.ReadStats()).seeks - index_before
+            timing_reads = request.index_state.get("timingReads", 0) - timings_before
             read = {
                 "cached": False,
-                "method": "index" if index_requests else "ffmpeg",
+                "method": "index" if index_requests or timing_reads else "ffmpeg",
                 "indexRequests": index_requests,
                 "probeBytes": probe.read.bytes,
                 "extractBytes": [stats.bytes for stats in reads],
@@ -684,7 +670,7 @@ def _index_report(request: SyncRequest) -> dict | None:
     counters = reader.counters if reader is not None else mkvindex.ReadCounters()
     return {"requests": counters.requests, "bytes": counters.bytes, "retries": counters.retries,
             "requestMs": round(counters.request_s * 1000, 1) if counters.request_s is not None else None,
-            "disabled": state.get("disabled")}
+            "timingReads": state.get("timingReads", 0), "disabled": state.get("disabled")}
 
 
 def _size(size_bytes: int | None) -> str:
@@ -697,22 +683,23 @@ def _size(size_bytes: int | None) -> str:
 
 def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_cache: Path,
              progress: Progress = lambda step, stage=None, eta_s=None: None,
-             provisional: Provisional | None = None) -> tuple[dict, str]:
+             interim: Interim | None = None) -> tuple[dict, str]:
     """Run one synchronization. Returns (report, corrected SRT text).
 
-    auto: samples first (short windows, widened when needed), then the whole
-    file when a cut shows up or the samples are not trustworthy, unless the
-    file is larger than auto_full_max_bytes and its reference track cannot be
-    read through the index within auto_full_max_targeted_s. Before a full
-    analysis, auto hands the result so far to `provisional`. samples: the same
-    without the last step. window and full: one analysis.
+    auto, text reference: progressive calibration (progressive.py), the scene
+    being played first, each result handed to `interim` as it comes; the full
+    analysis only when the zones stay unreliable (and the file is under
+    auto_full_max_bytes, or its track is read through the index within
+    auto_full_max_targeted_s). auto, audio reference: the full analysis (or
+    samples over auto_full_max_bytes). samples: short windows, widened when
+    needed, zones when they disagree. window and full: one analysis.
     """
     request.resolved(settings)
     started = time.monotonic()
     reference_cache.mkdir(parents=True, exist_ok=True)
     request.index_state["cache_dir"] = reference_cache
     try:
-        return _run_sync(settings, request, workdir, reference_cache, progress, started, provisional)
+        return _run_sync(settings, request, workdir, reference_cache, progress, started, interim)
     finally:
         reader = request.index_state.get("reader")
         if reader is not None:
@@ -720,7 +707,7 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
 
 
 def _run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_cache: Path,
-              progress: Progress, started: float, provisional: Provisional | None) -> tuple[dict, str]:
+              progress: Progress, started: float, interim: Interim | None) -> tuple[dict, str]:
 
     progress("Lecture du sous-titre")
     candidate = _prepare_candidate(settings, request, workdir)
@@ -729,14 +716,24 @@ def _run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference
     probe = None
     audio_full_skipped = None
     if request.mode == "auto":
-        kind, size_bytes, probe = _auto_kind(settings, request, reference_cache, progress)
-        if kind == "audio":
-            if size_bytes and size_bytes > request.auto_full_max_bytes:
-                audio_full_skipped = size_bytes
-                log.info("auto, audio reference: full analysis skipped, %s > %s bytes",
-                         size_bytes, request.auto_full_max_bytes)
-            else:
-                plan.append(("full", dataclasses.replace(request, mode="full"), "Analyse complète (repli audio)"))
+        progress("Analyse de la vidéo", stage="scene")
+        probe = media.probe(settings, request.video.url, request.video.allow_file)
+        track = None
+        if request.reference_kind != "audio":
+            track = media.choose_reference_track(probe.subtitles, request.exclude_reference_languages)
+        if track is not None:
+            return _run_progressive(settings, request, candidate, probe, track, workdir, reference_cache, progress,
+                                    interim, started)
+        # Audio samples are not reliable on real films (music and noise around 3
+        # short windows mislead the voice detection): the full analysis directly.
+        if not probe.audio:
+            raise SyncError("Ni piste de sous-titres texte ni piste audio dans la vidéo.")
+        if probe.size_bytes and probe.size_bytes > request.auto_full_max_bytes:
+            audio_full_skipped = probe.size_bytes
+            log.info("auto, audio reference: full analysis skipped, %s > %s bytes",
+                     probe.size_bytes, request.auto_full_max_bytes)
+        else:
+            plan.append(("full", dataclasses.replace(request, mode="full"), "Analyse complète (repli audio)"))
     if not plan and request.mode in ("auto", "samples"):
         for minutes in request.sample_minutes_steps:
             plan.append((f"samples-{_format_minutes(minutes)}",
@@ -770,63 +767,229 @@ def _run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference
 
     warnings: list[str] = []
     last = stages[-1]
-    auto_full = None
-    if request.mode == "auto" and last["issues"] and last["name"] != "full" and not audio_full_skipped:
-        auto_full = _auto_full_plan(settings, request, meta, reference_cache)
-    run_full = auto_full is not None and auto_full["run"]
-    # Zones: as the result when there is no full analysis, and as the provisional
-    # result before a full analysis read through the index (a few KiB per window).
-    if (last["name"].startswith("samples") and "cut" in last["issues"] and meta.get("method") == "subtitles"
-            and (not run_full or auto_full.get("by") == "time")):
+    # Samples mode, windows that disagree: zones.
+    if last["name"].startswith("samples") and "cut" in last["issues"] and meta.get("method") == "subtitles":
         zone_stage, zone_corrected = _zones_stage(settings, stage_request, candidate, reference, meta, workdir,
                                                   progress)
         if zone_stage is not None:
             stages.append(zone_stage)
             best = (zone_stage, zone_corrected, meta)
-            if not run_full:
-                advice = _full_advice(auto_full, meta)
-                if zone_stage["budgetExhausted"]:
-                    warnings.append(f"Coupures localisées à quelques minutes près seulement (budget de lecture de "
-                                    f"{_size(settings.cut_search_max_bytes)} atteint) : l'analyse complète est plus "
-                                    f"sûre ({advice}).")
-                elif "cutImprecise" in zone_stage["issues"]:
-                    # Not the budget: some intervals have no usable cue (music, silence) to place the cut.
-                    warnings.append("Certaines coupures localisées à quelques minutes près seulement (passages sans "
-                                    f"répliques exploitables) : l'analyse complète est plus sûre ({advice}).")
-    zones_done = best is not None and best[0]["name"] == "zones"
+            advice = _full_advice(None, meta)
+            if zone_stage["budgetExhausted"]:
+                warnings.append(f"Coupures localisées à quelques minutes près seulement (budget de lecture de "
+                                f"{_size(settings.cut_search_max_bytes)} atteint) : l'analyse complète est plus "
+                                f"sûre ({advice}).")
+            elif "cutImprecise" in zone_stage["issues"]:
+                # Not the budget: some intervals have no usable cue (music, silence) to place the cut.
+                warnings.append("Certaines coupures localisées à quelques minutes près seulement (passages sans "
+                                f"répliques exploitables) : l'analyse complète est plus sûre ({advice}).")
     if audio_full_skipped:
         warnings.append("Repli audio : les extraits sont peu fiables, analyse complète conseillée "
                         f"(mode Complet, environ {_size(audio_full_skipped)} à lire).")
-    elif run_full:
-        reason = "coupure probable" if "cut" in last["issues"] else "confiance faible sur les extraits"
-        label = f"Analyse complète ({reason})"
-        if provisional is not None and best is not None:
-            eta = auto_full.get("estimateS")
-            note = f"Résultat provisoire : analyse complète en cours{f' (environ {_duration(eta)})' if eta else ''}."
-            temp_report, temp_srt = _make_report(request, best, stages, [note], started, audio_full_skipped)
-            temp_report["provisional"] = True
-            log.info("provisional result: %s", summary(temp_report))
-            provisional(temp_report, temp_srt)
-        full_request = dataclasses.replace(request, mode="full")
-        progress(label, stage="full", eta_s=auto_full.get("estimateS"))
-        stage_dir = workdir / "full"
-        stage_dir.mkdir(exist_ok=True)
-        reference, meta, read = _reference(settings, full_request, stage_dir, reference_cache, progress, label)
-        result, corrected = _align(settings, full_request, candidate, reference, meta, stage_dir, progress, label)
-        stages.append({"name": "full", "label": label, "read": read, **result})
-        if corrected:
-            best = (stages[-1], corrected, meta)
-    elif auto_full is not None and not zones_done:
-        reason = "coupure probable" if "cut" in last["issues"] else "confiance faible sur les extraits"
-        warnings.append(f"{reason[0].upper()}{reason[1:]} : analyse complète conseillée "
-                        f"(mode Complet, {_full_advice(auto_full, meta)}).")
-        log.info("auto: full analysis skipped: %s", auto_full)
 
     if best is None:
         raise SyncError("La piste de référence contient trop peu de répliques dans les fenêtres analysées.")
     report, srt = _make_report(request, best, stages, warnings, started, audio_full_skipped)
-    report["autoFull"] = auto_full
     log.info("result: %s", json.dumps({k: report[k] for k in ("mode", "stage", "correction", "warnings")},
+                                      ensure_ascii=False))
+    return report, srt
+
+
+def _quiet(step, stage=None, eta_s=None) -> None:
+    pass
+
+
+def _clock_s(ms: int) -> str:
+    """Position for the toast: 1 h 05 or 12 min."""
+    minutes = ms // 60_000
+    return f"{minutes // 60} h {minutes % 60:02d}" if minutes >= 60 else f"{minutes} min"
+
+
+def _requests(request: SyncRequest) -> int:
+    reader = request.index_state.get("reader")
+    return reader.counters.requests if reader is not None else 0
+
+
+def _progressive_stage(engine: progressive.Engine, result: progressive.Result, issues: list[str]) -> dict:
+    checks = []
+    for window in result.windows:
+        residual, rate = _signed_gaps(result.corrected, window.cues)
+        checks.append({"startMs": window.start_ms, "durationMs": window.length_ms, "referenceCues": len(window.cues),
+                       "residualMs": residual, "matchRate": rate, "added": True,
+                       "trusted": window.offsets.get(result.ratio) is not None})
+    main = max(result.segments, key=lambda segment: segment["cues"])
+    return {
+        "name": "zones",
+        "label": "Calage progressif",
+        "read": {"cached": False, "bytes": engine.read_bytes},
+        "windows": [{"startMs": w.start_ms, "durationMs": w.length_ms} for w in result.windows],
+        "referenceCues": sum(len(w.cues) for w in result.windows),
+        "windowCues": [len(w.cues) for w in result.windows],
+        "correction": {"ratio": result.ratio, "ratioLabel": align.ratio_label(result.ratio),
+                       "offsetMs": main["offset_ms"], "segments": result.segments, "splits": len(result.cuts)},
+        "checks": checks,
+        "issues": issues,
+        "cuts": [{"atMs": cut.at_ms, "uncertaintyMs": cut.uncertainty_ms} for cut in result.cuts],
+        "windowsRead": len(result.windows),
+        "budgetExhausted": engine.budget_exhausted,
+    }
+
+
+def _progressive(settings: Settings, request: SyncRequest, candidate: list[subs.Cue], probe: media.ProbeResult,
+                 track: media.SubtitleTrack, meta: dict, workdir: Path, progress: Progress, interim: Interim | None,
+                 started: float) -> tuple[progressive.Engine, progressive.Result | None, list[str], dict]:
+    """Scene first, then the part to come, then the part already seen (see progressive.py).
+
+    Each result is handed to `interim` when a cue moves by more than 50 ms: at
+    once for the scene, after a seek, or when cues within interim_horizon_s
+    after the player move; otherwise at most every interim_min_interval_s."""
+    folder = workdir / "progressive"
+    folder.mkdir(exist_ok=True)
+    indexed = _indexed(settings, request, track)
+    duration = probe.duration_ms or (max(c.end for c in candidate) + 600_000)
+    reads = [0]
+
+    def fetch(start_ms: int, end_ms: int):
+        if indexed is not None and not request.index_state.get("disabled"):
+            result = _index_read(settings, request, indexed, start_ms + probe.start_ms, end_ms + probe.start_ms)
+            if result is not None:
+                return _to_player_time(result[0], probe.start_ms), result[1].bytes
+        reads[0] += 1
+        where = folder / f"read_{reads[0]}"
+        where.mkdir()
+        cues, stats = _extract_reference(settings, request, probe, track, [(start_ms, end_ms - start_ms)], where,
+                                         _quiet, "")
+        return cues, sum(s.bytes for s in stats)
+
+    plan = progressive.Plan(
+        window_ms=settings.progressive_window_s * 1000,
+        spacing_ms=settings.progressive_spacing_s * 1000,
+        precision_ms=settings.cut_search_precision_s * 1000,
+        first_shift_ms=settings.first_max_shift_s * 1000,
+        shift_ms=settings.cut_search_max_shift_s * 1000,
+        # Read through the index, a window costs a few KiB: the byte budget only
+        # applies to files that are not indexed.
+        budget_bytes=(1 << 62) if indexed is not None else settings.cut_search_max_bytes,
+    )
+    engine = progressive.Engine(settings, candidate, _for_alignment(candidate), duration, fetch, folder, plan)
+    position = request.position or progressive.Position(0, playing=False)
+    timeline: dict = {"positionMs": position.current()[0], "indexed": indexed is not None}
+    state = {"published": None, "at": 0.0, "pending": False}
+
+    def publish(reason: str, force: bool = False) -> None:
+        result = engine.result()
+        if result is None:
+            return
+        changed = progressive.moved(state["published"], result.timings)
+        if not changed:
+            state["pending"] = False
+            return
+        p, _ = position.current()
+        near = any(p - 30_000 <= start <= p + settings.interim_horizon_s * 1000 for start in changed)
+        if not (force or near or time.monotonic() - state["at"] >= settings.interim_min_interval_s):
+            state["pending"] = True
+            return
+        if "firstS" not in timeline:
+            timeline.update(firstS=round(time.monotonic() - started, 1), firstRequests=_requests(request),
+                            firstWindows=len(engine.windows))
+        state.update(published=result.timings, at=time.monotonic(), pending=False)
+        if interim is None:
+            return
+        stage = _progressive_stage(engine, result, [])
+        report, srt = _make_report(request, (stage, result.corrected, meta), [stage], [], started, None)
+        report.update(interim=reason, timeline=dict(timeline))
+        log.info("interim (%s): %s", reason, summary(report))
+        interim(report, srt, reason)
+
+    seeks_seen = 0
+    loop_started = time.monotonic()
+    while True:
+        p, seeks = position.current()
+        seek = seeks != seeks_seen
+        seeks_seen = seeks
+        task = engine.next_task(p)
+        if task is None or (not task.ahead and "aheadS" not in timeline):
+            if "aheadS" not in timeline:
+                timeline.update(aheadS=round(time.monotonic() - started, 1), aheadRequests=_requests(request),
+                                aheadWindows=len(engine.windows))
+                publish("ahead", force=state["pending"])
+            if task is None:
+                break
+        done = len(engine.windows)
+        rate = (time.monotonic() - loop_started) / done if done else None
+        # Rough time left: windows still to read on both sides, at the pace so far.
+        left = (duration / (plan.spacing_ms + plan.window_ms)) - done
+        eta = round(max(0.0, left) * rate) if rate and left > 0 else None
+        if task.kind == "scene":
+            progress("Calage sur la nouvelle position" if seek and state["published"] else "Calage sur la scène en cours",
+                     stage="scene")
+        elif task.kind == "cut":
+            progress(f"Localisation d'une coupure vers {_clock_s(task.start_ms)}",
+                     stage="ahead" if task.ahead else "behind", eta_s=eta)
+        elif task.ahead:
+            progress(f"Partie à venir : extrait vers {_clock_s(task.start_ms)}", stage="ahead", eta_s=eta)
+        else:
+            progress(f"Partie déjà vue : extrait vers {_clock_s(task.start_ms)}", stage="behind", eta_s=eta)
+        engine.run_task(task)
+        engine.choose_ratio()
+        if task.kind == "scene":
+            publish("seek" if state["published"] is not None else "scene", force=True)
+        else:
+            publish("progress", force=state["published"] is None)
+    result = engine.result()
+    issues = engine.unreliable(result)
+    timeline.update(windows=len(engine.windows), trusted=len(engine.trusted()), seeks=seeks_seen,
+                    zonesS=round(time.monotonic() - started, 1), zonesRequests=_requests(request))
+    log.info("progressive: %s, issues %s", json.dumps(timeline), issues)
+    return engine, result, issues, timeline
+
+
+def _run_progressive(settings: Settings, request: SyncRequest, candidate: list[subs.Cue], probe: media.ProbeResult,
+                     track: media.SubtitleTrack, workdir: Path, reference_cache: Path, progress: Progress,
+                     interim: Interim | None, started: float) -> tuple[dict, str]:
+    log.info("reference track: %s, player at %s", track.describe(),
+             request.position.current()[0] if request.position else None)
+    meta = {"method": "subtitles", "source": track.describe(), "windows": None, "durationMs": probe.duration_ms,
+            "sizeBytes": probe.size_bytes}
+    engine, result, issues, timeline = _progressive(settings, request, candidate, probe, track, meta, workdir,
+                                                    progress, interim, started)
+    stages: list[dict] = []
+    warnings: list[str] = []
+    best = None
+    if result is not None:
+        stage = _progressive_stage(engine, result, issues)
+        stages.append(stage)
+        best = (stage, result.corrected, meta)
+    auto_full = None
+    if issues:
+        auto_full = _auto_full_plan(settings, request, meta, reference_cache)
+        reasons = {"cutImprecise": "coupures mal placées", "fewTrusted": "peu d'extraits fiables",
+                   "noTrustedWindow": "aucun extrait fiable", "budget": "budget de lecture atteint"}
+        why = ", ".join(reasons.get(issue, issue) for issue in issues)
+        if auto_full["run"]:
+            label = f"Analyse complète ({why})"
+            progress(label, stage="full", eta_s=auto_full.get("estimateS"))
+            full_request = dataclasses.replace(request, mode="full")
+            stage_dir = workdir / "full"
+            stage_dir.mkdir(exist_ok=True)
+            reference, full_meta, read = _reference(settings, full_request, stage_dir, reference_cache, progress,
+                                                    label, probe)
+            full, corrected = _align(settings, full_request, candidate, reference, full_meta, stage_dir, progress,
+                                     label)
+            stages.append({"name": "full", "label": label, "read": read, **full})
+            if corrected:
+                best = (stages[-1], corrected, full_meta)
+        elif best is not None:
+            warnings.append(f"Zones peu fiables ({why}) : analyse complète conseillée (mode Complet, "
+                            f"{_full_advice(auto_full, meta)}).")
+            log.info("auto: full analysis skipped: %s", auto_full)
+    if best is None:
+        raise SyncError("Aucun extrait fiable : la piste de référence ne correspond pas au sous-titre "
+                        "(essaie le mode Complet).")
+    report, srt = _make_report(request, best, stages, warnings, started, None)
+    timeline.update(totalS=round(time.monotonic() - started, 1), requests=_requests(request))
+    report.update(autoFull=auto_full, timeline=timeline)
+    log.info("result: %s", json.dumps({k: report[k] for k in ("mode", "stage", "correction", "warnings", "timeline")},
                                       ensure_ascii=False))
     return report, srt
 
@@ -903,6 +1066,7 @@ def _make_report(request: SyncRequest, best: tuple[dict, list[subs.Cue], dict], 
         "ratioTrusted": ratio_trusted,
         "cuts": final.get("cuts"),
         "extraWindows": final.get("extraWindows"),
+        "windowsRead": final.get("windowsRead"),
         "checks": final["checks"],
         "warnings": warnings,
         "cues": len(corrected),
@@ -949,6 +1113,8 @@ def summary(report: dict) -> str:
         parts.append(f"{len(cuts)} coupure(s) vers {where} (± {max(1, round(spread / 60_000))} min)")
         if report.get("extraWindows"):
             parts.append(f"{report['extraWindows']} extrait(s) en plus")
+    if report.get("windowsRead"):
+        parts.append(f"{report['windowsRead']} extrait(s) lus")
     elif correction["splits"]:
         offsets = ", ".join(f"{s['offset_ms'] / 1000:+.1f} s".replace(".", ",") for s in correction["segments"][:4])
         parts.append(f"{correction['splits']} coupure(s) ({offsets})")

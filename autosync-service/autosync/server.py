@@ -33,9 +33,10 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
-from .config import HOST, VERSION, Settings, load_settings
+from .config import API_VERSION, HOST, VERSION, Settings, load_settings
 from .logs import setup_logging
 from .pipeline import MODES, SyncError, SyncRequest, VideoSource, run_sync, summary
+from .progressive import Position
 
 log = logging.getLogger("autosync.server")
 
@@ -56,24 +57,29 @@ class Job:
     lock_key: str = ""  # key used to deduplicate identical running jobs
     status: str = "queued"  # queued, running, done, error
     step: str = "En attente"
-    stage: str | None = None  # current analysis: samples-2, samples-4, window, full
+    stage: str | None = None  # current analysis: scene, ahead, behind, samples-2, samples-4, window, full
     error: str | None = None
     report: dict | None = None
     created: float = field(default_factory=time.time)
     eta_until: float | None = None  # estimated end of the current analysis
-    # First result applied while a long full analysis runs (pipeline.Provisional).
-    provisional: dict | None = None
-    provisional_key: str | None = None
+    # Latest result to apply while the job goes on (pipeline.Interim), numbered.
+    interim: dict | None = None
+    interim_key: str | None = None
+    interim_seq: int = 0
+    interim_reason: str | None = None
+    position: Position | None = None
 
     def to_dict(self, base_url: str) -> dict:
         data = {"jobId": self.id, "status": self.status, "step": self.step, "stage": self.stage}
         if self.status == "running" and self.eta_until is not None:
             data["etaS"] = max(0, round(self.eta_until - time.time()))
-        if self.provisional is not None and self.status == "running":
-            data["provisional"] = {
-                "summary": summary(self.provisional),
-                "srtUrl": f"{base_url}/result/{self.provisional_key}.srt",
-                "report": self.provisional,
+        if self.interim is not None and self.status == "running":
+            data["interim"] = {
+                "seq": self.interim_seq,
+                "reason": self.interim_reason,
+                "summary": summary(self.interim),
+                "srtUrl": f"{base_url}/result/{self.interim_key}.srt",
+                "report": self.interim,
             }
         if self.error:
             data["error"] = self.error
@@ -248,6 +254,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 result[key] = value[:limit]
         return result or None
 
+    def parse_position(value) -> tuple[int, bool] | None:
+        """Player position {"ms": ..., "playing": ...}: where the auto mode starts."""
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise BadRequest("position invalide.")
+        ms = value.get("ms")
+        if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not 0 <= ms <= 48 * 3600 * 1000:
+            raise BadRequest("position.ms invalide.")
+        return int(ms), value.get("playing") is not False
+
     async def read_json(request: Request) -> dict:
         limit = settings.max_subtitle_bytes * 4 // 3 + 64 * 1024
         length = request.headers.get("content-length")
@@ -277,6 +294,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     async def execute(job: Job, request: SyncRequest, subtitle_url: str | None) -> None:
         job_log = logging.getLogger(f"autosync.job.{job.id[:8]}")
+        interim_files: list[str] = []
         try:
             async with semaphore:
                 job.status = "running"
@@ -291,12 +309,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         job.eta_until = time.time() + eta_s
                     job_log.info("step: %s%s", step, f" (about {eta_s:.0f} s left)" if eta_s is not None else "")
 
-                def provisional(report: dict, srt: str) -> None:
+                def interim(report: dict, srt: str, reason: str) -> None:
                     # Not a cache entry (no .json): only the final result is cached.
-                    key = hashlib.sha256((request.result_key() + ":provisional").encode()).hexdigest()[:32]
+                    # The UI reads each one at once; the previous file goes.
+                    seq = job.interim_seq + 1
+                    key = hashlib.sha256(f"{job.id}:interim:{seq}".encode()).hexdigest()[:32]
                     (results_dir / f"{key}.srt").write_text(srt, encoding="utf-8", newline="\n")
-                    job.provisional_key, job.provisional = key, report
-                    job_log.info("provisional: %s", summary(report))
+                    previous = job.interim_key
+                    job.interim_key, job.interim, job.interim_reason, job.interim_seq = key, report, reason, seq
+                    if previous:
+                        interim_files.append(previous)
+                    job_log.info("interim %d (%s): %s", seq, reason, summary(report))
 
                 if subtitle_url:
                     progress("Téléchargement du sous-titre")
@@ -308,9 +331,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 workdir = Path(tempfile.mkdtemp(prefix="autosync-"))
                 try:
                     report, srt = await asyncio.to_thread(
-                        run_sync, settings, request, workdir, references_dir, progress, provisional)
+                        run_sync, settings, request, workdir, references_dir, progress, interim)
                 finally:
                     shutil.rmtree(workdir, ignore_errors=True)
+                    if job.interim_key:
+                        interim_files.append(job.interim_key)
+                    for key in interim_files:
+                        (results_dir / f"{key}.srt").unlink(missing_ok=True)
                 key = request.result_key()
                 (results_dir / f"{key}.srt").write_text(srt, encoding="utf-8", newline="\n")
                 (results_dir / f"{key}.json").write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
@@ -345,6 +372,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "ok": not settings.check_binaries(),
             "version": VERSION,
+            "apiVersion": API_VERSION,
             "missing": settings.check_binaries(),
             "defaultMode": settings.default_mode,
             "running": sum(1 for j in jobs.values() if j.status == "running"),
@@ -382,6 +410,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         sync_request = SyncRequest(video=video, subtitle=data, subtitle_name=str(subtitle.get("name") or "subtitle")[:200],
                                    mode=mode, audio=parse_audio(payload), **parse_options(payload))
+        position = parse_position(payload.get("position"))
+        if position is not None:
+            sync_request.position = Position(*position)
         sync_request.resolved(settings)
         # Before the download, key on the URL; the real key is set once the bytes are known.
         first_key = sync_request.result_key() if data else hashlib.sha256(
@@ -395,12 +426,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 jobs[job.id] = job
                 return job.to_dict(base_url)
         if first_key in active_by_key and active_by_key[first_key] in jobs:
-            return jobs[active_by_key[first_key]].to_dict(base_url)
+            running = jobs[active_by_key[first_key]]
+            if position is not None and running.position is not None:
+                running.position.update(*position)
+            return running.to_dict(base_url)
         waiting = sum(1 for j in jobs.values() if j.status in ("queued", "running"))
         if waiting >= settings.max_queued_jobs:
             raise BadRequest("Trop de synchronisations en cours, réessaie plus tard.", 429)
 
-        job = Job(id=uuid.uuid4().hex, result_key=first_key, lock_key=first_key)
+        job = Job(id=uuid.uuid4().hex, result_key=first_key, lock_key=first_key, position=sync_request.position)
         jobs[job.id] = job
         active_by_key[first_key] = job.id
         prune_jobs()
@@ -414,6 +448,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if job is None:
             raise BadRequest("Job inconnu.", 404)
         return job.to_dict(base_url)
+
+    @app.post("/jobs/{job_id}/position")
+    async def job_position(job_id: str, request: Request):
+        """The player moved (seek, or simply playback): the next windows follow it."""
+        job = jobs.get(job_id)
+        if job is None:
+            raise BadRequest("Job inconnu.", 404)
+        payload = await read_json(request)
+        position = parse_position(payload)
+        if position is None:
+            raise BadRequest("position manquante.")
+        if job.position is not None and job.status in ("queued", "running"):
+            if job.position.update(*position):
+                log.info("job %s: seek to %d ms", job.id[:8], position[0])
+        return {"ok": True}
 
     @app.get("/result/{name}")
     async def result(name: str):
@@ -437,7 +486,27 @@ def main() -> None:
     if missing:
         log.error("missing binaries: %s", ", ".join(missing))
     log.info("listening on http://%s:%d, origins %s", HOST, settings.port, settings.allowed_origins)
-    uvicorn.run(create_app(settings), host=HOST, port=settings.port, log_level="warning", access_log=False)
+    configs = [uvicorn.Config(create_app(settings), host=HOST, port=settings.port, log_level="warning",
+                              access_log=False)]
+    if settings.ui_root:
+        # Same process, second listener: the web UI for the desktop shell.
+        from .uiserver import create_ui_app
+        ui_app = create_ui_app(settings.ui_root, settings.ui_host, settings.ui_port)
+        configs.append(uvicorn.Config(ui_app, host=HOST, port=settings.ui_port, log_level="warning", access_log=False))
+        log.info("web UI on http://%s:%d for Host %s, from %s", HOST, settings.ui_port, settings.ui_host,
+                 settings.ui_root)
+
+    async def serve() -> None:
+        servers = [uvicorn.Server(config) for config in configs]
+        # A listener that cannot bind (port taken) ends the whole process.
+        await asyncio.gather(*(server.serve() for server in servers))
+
+    try:
+        asyncio.run(serve())
+    except SystemExit:
+        log.error("a listener could not start (port %d or %d taken?): service stopped", settings.port,
+                  settings.ui_port)
+        raise
 
 
 if __name__ == "__main__":

@@ -122,6 +122,14 @@ def main() -> int:
         same = len(cues) == len(reference) and all(
             (a.start, a.end, a.text) == (b.start, b.end, TAGS.sub("", b.text).strip()) for a, b in zip(cues, reference))
         check(f"track {track.sub_index} ({track.codec}) same cues as ffmpeg", same, f"{len(cues)} cues")
+        # Timings from the index alone (no block read): the same starts and ends.
+        timed = mkvindex.timings(index, entry, None, None)
+        check(f"track {track.sub_index} timings from the index alone", timed is not None and
+              [(c.start, c.end) for c in timed] == [(c.start, c.end) for c in cues],
+              f"{len(timed or [])} cues")
+        window = mkvindex.timings(index, entry, 60_000, 120_000)
+        check(f"track {track.sub_index} timings of one window", window is not None and
+              [(c.start, c.end) for c in window] == [(c.start, c.end) for c in cues if 60_000 <= c.start < 120_000])
 
     # A byte of the cluster header that looks like a block ID followed by a huge
     # size must not trigger a huge read (seen on a real file: 218 MiB for one window).
@@ -196,18 +204,29 @@ def main() -> int:
     # 3. A refusing server: the sync falls back to ffmpeg and gives the same result.
     candidate = (media_dir / "offset.srt").read_bytes()
     results = {}
+    blocks = dataclasses.replace(fast, index_timings_only=False)
     for behaviour in ("ok", "403"):
         Handler.behaviour = behaviour
         with tempfile.TemporaryDirectory() as tmp:
             request = SyncRequest(video=VideoSource(url=url, key=f"index-{behaviour}"), subtitle=candidate,
                                   mode="samples")
-            report, _ = run_sync(fast, request, Path(tmp), Path(tmp) / "refs")
+            report, _ = run_sync(blocks, request, Path(tmp), Path(tmp) / "refs")
         results[behaviour] = report
         print(f"     {behaviour}: {summary(report)} | index {report['indexRead']} | "
               f"read {report['stages'][0]['read'].get('method')}")
     same = results["ok"]["correction"]["offsetMs"] == results["403"]["correction"]["offsetMs"]
     check("403: fallback to ffmpeg, same offset", same and results["403"]["indexRead"]["disabled"] is not None
           and results["ok"]["stages"][0]["read"]["method"] == "index")
+    # 4. Timings only: the index read (a few requests), then no request per cue.
+    Handler.behaviour, Handler.requests = "ok", 0
+    with tempfile.TemporaryDirectory() as tmp:
+        request = SyncRequest(video=VideoSource(url=url, key="index-timings"), subtitle=candidate, mode="samples")
+        report, _ = run_sync(fast, request, Path(tmp), Path(tmp) / "refs")
+    index_read = report["indexRead"]
+    check("timings only: same offset, index requests only",
+          report["correction"]["offsetMs"] == results["ok"]["correction"]["offsetMs"]
+          and index_read["timingReads"] > 0 and index_read["requests"] < results["ok"]["indexRead"]["requests"]
+          and report["stages"][0]["read"]["method"] == "index", f"{index_read}")
     server.shutdown()
     print("all passed" if failures == 0 else f"{failures} failure(s)")
     return 1 if failures else 0

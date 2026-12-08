@@ -190,7 +190,8 @@ def main() -> int:
                 started = time.monotonic()
                 temporary = []
                 result, srt = run_sync(settings, request, Path(tmp), reference_cache,
-                                       provisional=lambda report, _srt: temporary.append(summary(report)))
+                                       interim=lambda report, _srt, reason: temporary.append(
+                                           f"{reason} {report['timeline'].get('firstS')} s: {summary(report)}"))
                 elapsed = time.monotonic() - started
             (out / "results" / f"{name}.{mode}.srt").write_text(srt, encoding="utf-8")
             measured = errors(truth, parse_srt(srt))
@@ -209,7 +210,8 @@ def main() -> int:
                    "readBytes": cost, "summary": summary(result), "warnings": result["warnings"],
                    "error": measured, "seconds": round(elapsed, 1),
                    "indexRead": result.get("indexRead"), "fullRead": result.get("fullRead"),
-                   "autoFull": result.get("autoFull"), "provisional": temporary,
+                   "autoFull": result.get("autoFull"), "interim": temporary,
+                   "timeline": result.get("timeline"),
                    "readMethods": {stage["name"]: stage["read"].get("method") for stage in result["stages"]}}
             report["runs"].append(run)
             print(f"{name:7s} {mode:8s} median {measured['medianAbsMs']} ms, max {measured['maxAbsMs']} ms,"

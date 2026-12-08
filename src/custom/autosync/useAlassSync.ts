@@ -5,8 +5,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { languages, useToast } from 'stremio/common';
-import { candidateFromTrack, checkHealth, fetchResult, ServiceError, startSync, waitForJob } from './client';
-import type { Job, JobResult } from './client';
+import { candidateFromTrack, checkHealth, fetchResult, sendPosition, SERVICE_API_VERSION, ServiceError, startSync, waitForJob } from './client';
+import type { Health, InterimResult, Job, JobResult, PlayerPosition } from './client';
 import { sameTimings } from './srtTiming';
 import { resolveVideo } from './resolveVideo';
 import type { StreamLike, StatisticsSelection } from './resolveVideo';
@@ -48,6 +48,8 @@ type Args<P extends MenuProps> = {
             stream: unknown | null,
             audioTracks?: AudioTrack[] | null,
             selectedAudioTrackId?: string | null,
+            time?: number | null,
+            paused?: boolean | null,
         },
         addExtraSubtitlesTracks: (tracks: Track[]) => void,
     },
@@ -79,6 +81,15 @@ type Toasts = {
 const TITLE = 'Synchro auto (alass)';
 // The progress toast is replaced when its text changes, at most this often.
 const PROGRESS_REFRESH_MS = 10000;
+// The position goes to the service on a seek (a jump of more than SEEK_MS from
+// where playback should be) and at least every POSITION_REFRESH_MS.
+const SEEK_MS = 5000;
+const POSITION_REFRESH_MS = 15000;
+const INTERIM_TITLES: Record<string, string> = {
+    scene: 'Calé sur la scène en cours',
+    seek: 'Calé sur la nouvelle position',
+    ahead: 'Partie à venir calée',
+};
 
 const resultKey = (result: JobResult, fallback: string) =>
     /\/result\/([0-9a-f]+)\.srt$/.exec(result.srtUrl)?.[1] ?? fallback;
@@ -114,25 +125,51 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
     const [state, setState] = useState<AlassSyncState>('idle');
     const [step, setStep] = useState<string | null>(null);
     const [serviceUp, setServiceUp] = useState<boolean | null>(null);
+    // API version of an incompatible service (null: none given); undefined when compatible.
+    const [incompatible, setIncompatible] = useState<number | null | undefined>(undefined);
+    const warnedIncompatible = useRef(false);
     const abortRef = useRef<AbortController | null>(null);
     // Synced track id to the track it was made from, to re-sync from the original.
     const sources = useRef(new Map<string, Track>());
     const pendingSelection = useRef<string | null>(null);
     const menuPropsRef = useRef(menuProps);
     menuPropsRef.current = menuProps;
+    const videoStateRef = useRef(video.state);
+    videoStateRef.current = video.state;
 
     const stream = player.selected?.stream ?? null;
     const videoStream = video.state.stream;
 
+    // Service and UI must speak the same API: otherwise a clear toast, once.
+    const onHealth = useCallback((health: Health) => {
+        setServiceUp(health.up);
+        if (health.up && !health.compatible) {
+            setIncompatible(health.apiVersion ?? null);
+            if (!warnedIncompatible.current) {
+                warnedIncompatible.current = true;
+                toast.show({
+                    type: 'error',
+                    title: TITLE,
+                    message: `Service de synchro incompatible avec cette interface (API ${health.apiVersion ?? 'inconnue'}, ` +
+                        `attendue ${SERVICE_API_VERSION}). Mets à jour le service (update-service.ps1) puis relance Stremio.`,
+                    timeout: 15000,
+                });
+            }
+        } else if (health.up) {
+            setIncompatible(undefined);
+        }
+        return health.up && health.compatible;
+    }, [toast]);
+
     useEffect(() => {
         let cancelled = false;
-        checkHealth(settings.serviceUrl).then((up) => {
-            if (!cancelled) setServiceUp(up);
+        checkHealth(settings.serviceUrl).then((health) => {
+            if (!cancelled) onHealth(health);
         });
         return () => {
             cancelled = true;
         };
-    }, [settings.serviceUrl, videoStream]);
+    }, [settings.serviceUrl, videoStream, onHealth]);
 
     useEffect(() => {
         abortRef.current?.abort();
@@ -195,11 +232,16 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 :
                 mode === 'window' ? { windowMinutes: settings.windowMinutes } : undefined;
             const audio = selectedAudio(video.state.audioTracks, video.state.selectedAudioTrackId);
-            const started = await startSync(settings.serviceUrl, { video: target, subtitle: candidate, mode, options, audio }, controller.signal);
+            const playerPosition = (): PlayerPosition | undefined => {
+                const { time, paused } = videoStateRef.current;
+                return typeof time === 'number' && Number.isFinite(time) ? { ms: Math.max(0, Math.round(time)), playing: paused === false } : undefined;
+            };
+            const position = playerPosition();
+            const started = await startSync(settings.serviceUrl, { video: target, subtitle: candidate, mode, options, audio, position }, controller.signal);
             setServiceUp(true);
             const toasts = toast as unknown as Toasts;
 
-            const addTrack = (key: string, buffer: ArrayBuffer) => {
+            const addTrack = (key: string, buffer: ArrayBuffer, step?: number) => {
                 const id = `${TRACK_PREFIX}${key}`;
                 const track: Track = {
                     id,
@@ -207,7 +249,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                     buffer,
                     filename: `${key}.srt`,
                     lang: source.lang,
-                    label: `${shortLanguage(source.lang)} · synchro auto`,
+                    label: `${shortLanguage(source.lang)} · synchro auto${step ? ` (partiel ${step})` : ''}`,
                     origin: ORIGIN,
                 };
                 sources.current.set(id, source);
@@ -234,27 +276,61 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 progressToast = null;
             };
 
-            let provisional: { id: string, buffer: ArrayBuffer } | null = null;
-            let provisionalLoading = false;
-            const applyProvisional = async (result: JobResult) => {
-                provisionalLoading = true;
+            // Results of this run applied so far: the last one shown, and every id
+            // (to follow the user: a track they picked themselves is never replaced).
+            let applied: { id: string, buffer: ArrayBuffer } | null = null;
+            const runTracks = new Set<string>();
+            let interimSeq = 0;
+            let interimCount = 0;
+            let interimLoading = false;
+            const following = () => {
+                const shown = menuPropsRef.current.selectedExtraSubtitlesTrackId;
+                return shown === null || shown === selected?.id || runTracks.has(shown) ||
+                    (pendingSelection.current !== null && runTracks.has(pendingSelection.current));
+            };
+            // Adds the result unless its timings match the last one to 50 ms; selects
+            // it if the user still shows this run's track. True when it was added.
+            const apply = (key: string, buffer: ArrayBuffer, step?: number) => {
+                if (applied && sameTimings(applied.buffer, buffer)) return false;
+                const follow = following();
+                const id = addTrack(key, buffer, step);
+                runTracks.add(id);
+                applied = { id, buffer };
+                if (follow) pendingSelection.current = id;
+                return true;
+            };
+            const applyInterim = async (result: InterimResult) => {
+                interimLoading = true;
                 try {
                     const buffer = await fetchResult(result.srtUrl, controller.signal);
                     if (controller.signal.aborted) return;
-                    const id = addTrack(resultKey(result, `${started.jobId}p`), buffer);
-                    provisional = { id, buffer };
-                    pendingSelection.current = id;
-                    clearProgress();
-                    toasts.show({
-                        type: 'info',
-                        title: 'Sous-titres synchronisés (provisoire)',
-                        message: [result.summary, ...result.report.warnings].join('\n'),
-                        timeout: 8000,
-                    });
+                    interimSeq = result.seq;
+                    const title = INTERIM_TITLES[result.reason];
+                    if (apply(resultKey(result, `${started.jobId}i${result.seq}`), buffer, interimCount + 1)) {
+                        interimCount += 1;
+                    }
+                    if (title) {
+                        clearProgress();
+                        toasts.show({ type: 'info', title, message: result.summary, timeout: 6000 });
+                    }
                 } catch (error) {
-                    // The final result will come anyway: a failed provisional load is not fatal.
-                    if (!controller.signal.aborted) console.warn('alass: provisional result not loaded', error);
+                    // The next result or the final one will come: not fatal.
+                    if (!controller.signal.aborted) console.warn('alass: interim result not loaded', error);
+                } finally {
+                    interimLoading = false;
                 }
+            };
+
+            // Player position for the service: on a seek, and every POSITION_REFRESH_MS.
+            let sent = position ? { ...position, at: Date.now() } : null;
+            const followPlayer = (jobId: string) => {
+                const now = playerPosition();
+                if (!now) return;
+                const expected = sent ? sent.ms + (sent.playing ? Date.now() - sent.at : 0) : null;
+                if (expected !== null && Math.abs(now.ms - expected) <= SEEK_MS && sent && now.playing === sent.playing &&
+                    Date.now() - sent.at < POSITION_REFRESH_MS) return;
+                sent = { ...now, at: Date.now() };
+                sendPosition(settings.serviceUrl, jobId, now, controller.signal).catch(() => undefined);
             };
 
             const onUpdate = (current: Job) => {
@@ -263,11 +339,12 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 setStep(`${current.step}${eta}`);
                 const newStage = Boolean(current.stage) && current.stage !== lastStage;
                 if (newStage) lastStage = current.stage ?? null;
-                if (current.status === 'running' && (newStage || eta)) {
-                    showProgress(`${provisional ? 'Analyse complète en cours' : 'Étape'} : ${stepName}${eta}`, newStage);
+                if (current.status === 'running' && current.stage !== 'scene' && (newStage || eta)) {
+                    showProgress(`${applied ? 'Calage en cours' : 'Étape'} : ${stepName}${eta}`, newStage);
                 }
-                if (current.provisional && !provisional && !provisionalLoading) {
-                    applyProvisional(current.provisional);
+                if (current.status === 'running') followPlayer(current.jobId);
+                if (current.interim && current.interim.seq > interimSeq && !interimLoading) {
+                    applyInterim(current.interim);
                 }
             };
             const job: Job = await waitForJob(settings.serviceUrl, started, onUpdate, controller.signal);
@@ -277,29 +354,15 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             const buffer = await fetchResult(job.result.srtUrl, controller.signal);
             if (controller.signal.aborted) return;
             const { warnings, cached } = job.result.report;
-            const temp = provisional as { id: string, buffer: ArrayBuffer } | null;
-            if (temp && sameTimings(temp.buffer, buffer)) {
-                // Same cues to a few ms: the provisional track stays, no reload.
-                toasts.show({
-                    type: warnings.length > 0 ? 'info' : 'success',
-                    title: 'Sous-titres synchronisés (définitif, identique au provisoire)',
-                    message: [job.result.summary, ...warnings].join('\n'),
-                    timeout: warnings.length > 0 ? 10000 : 6000,
-                });
-            } else {
-                const id = addTrack(resultKey(job.result, job.jobId), buffer);
-                // Follow the user: replace the provisional track only if it is still the one shown.
-                const shown = menuPropsRef.current.selectedExtraSubtitlesTrackId;
-                if (!temp || shown === temp.id || pendingSelection.current === temp.id) {
-                    pendingSelection.current = id;
-                }
-                toasts.show({
-                    type: warnings.length > 0 ? 'info' : 'success',
-                    title: temp ? 'Sous-titres synchronisés (définitif)' : cached ? 'Sous-titres synchronisés (cache)' : 'Sous-titres synchronisés',
-                    message: [job.result.summary, ...warnings].join('\n'),
-                    timeout: warnings.length > 0 ? 10000 : 6000,
-                });
-            }
+            const before = applied as { id: string, buffer: ArrayBuffer } | null;
+            const added = apply(resultKey(job.result, job.jobId), buffer);
+            toasts.show({
+                type: warnings.length > 0 ? 'info' : 'success',
+                title: !before ? cached ? 'Sous-titres synchronisés (cache)' : 'Sous-titres synchronisés' :
+                    added ? 'Sous-titres synchronisés (définitif)' : 'Sous-titres synchronisés (définitif, identique)',
+                message: [job.result.summary, ...warnings].join('\n'),
+                timeout: warnings.length > 0 ? 10000 : 6000,
+            });
             setState('done');
             setStep(null);
         } catch (error) {
@@ -316,11 +379,11 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
 
     const onClick = useCallback(() => {
         if (state === 'syncing') return;
-        if (serviceUp === false) {
-            checkHealth(settings.serviceUrl).then((up) => {
-                setServiceUp(up);
-                if (up) run();
-                else toast.show({
+        if (serviceUp === false || incompatible !== undefined) {
+            checkHealth(settings.serviceUrl).then((health) => {
+                warnedIncompatible.current = false;
+                if (onHealth(health)) run();
+                else if (!health.up) toast.show({
                     type: 'error',
                     title: TITLE,
                     message: `Service injoignable sur ${settings.serviceUrl}. Lance-le puis réessaie.`,
@@ -330,7 +393,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             return;
         }
         run();
-    }, [run, serviceUp, settings.serviceUrl, state, toast]);
+    }, [incompatible, onHealth, run, serviceUp, settings.serviceUrl, state, toast]);
 
     const onModeChange = useCallback(() => {
         setMode((current) => {
@@ -340,25 +403,28 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         });
     }, []);
 
-    const displayState: AlassSyncState = serviceUp === false && state !== 'syncing' ? 'offline' : state;
+    const displayState: AlassSyncState = (serviceUp === false || incompatible !== undefined) && state !== 'syncing' ? 'offline' : state;
     const label = displayState === 'syncing' ?
         step ?? 'Synchro en cours'
         :
         displayState === 'offline' ?
-            'Service alass arrêté'
+            incompatible !== undefined ? 'Service alass à mettre à jour' : 'Service alass arrêté'
             :
             displayState === 'done' ? 'Resynchroniser (alass)' : 'Synchro auto (alass)';
 
     const alassSync = useMemo<AlassSyncProps>(() => ({
         state: displayState,
         label,
-        title: displayState === 'offline' ? `Service injoignable sur ${settings.serviceUrl}` : 'Synchroniser le sous-titre sélectionné avec alass',
+        title: displayState === 'offline' ?
+            incompatible !== undefined ? `Service incompatible (API ${incompatible ?? 'inconnue'}, attendue ${SERVICE_API_VERSION})` : `Service injoignable sur ${settings.serviceUrl}`
+            :
+            'Synchroniser le sous-titre sélectionné avec alass',
         mode,
         modeLabel: MODE_LABELS[mode],
         modeTitle: MODE_TITLES[mode],
         onClick,
         onModeChange,
-    }), [displayState, label, mode, onClick, onModeChange, settings.serviceUrl]);
+    }), [displayState, incompatible, label, mode, onClick, onModeChange, settings.serviceUrl]);
 
     return useMemo(() => ({ ...menuProps, alassSync }), [menuProps, alassSync]);
 };

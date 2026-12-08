@@ -22,6 +22,13 @@ export type SyncPayload = {
         lang?: string,
         label?: string,
     },
+    // Player position: auto mode calibrates the scene being played first.
+    position?: PlayerPosition,
+};
+
+export type PlayerPosition = {
+    ms: number,
+    playing: boolean,
 };
 
 export type SyncReport = {
@@ -37,8 +44,8 @@ export type SyncReport = {
     },
     warnings: string[],
     cached?: boolean,
-    // A first result applied while a long full analysis runs.
-    provisional?: boolean,
+    // Set on a result handed over while the job goes on: scene, seek, progress, ahead.
+    interim?: string,
     elapsedS: number,
 };
 
@@ -48,21 +55,38 @@ export type JobResult = {
     report: SyncReport,
 };
 
+export type InterimResult = JobResult & {
+    // Increases with each new result of the job.
+    seq: number,
+    reason: string,
+};
+
 export type Job = {
     jobId: string,
     status: 'queued' | 'running' | 'done' | 'error',
     step: string,
-    // Current analysis: samples-2, samples-4, window, zones or full.
+    // Current analysis: scene, ahead, behind (auto), samples-2, samples-4, window, zones or full.
     stage?: string | null,
     // Estimated seconds left for the current analysis, when the service knows.
     etaS?: number,
     error?: string,
-    // Result so far, while the full analysis runs (auto mode).
-    provisional?: JobResult,
+    // Latest result to apply while the job goes on (auto mode).
+    interim?: InterimResult,
     result?: JobResult,
 };
 
 export class ServiceError extends Error {}
+
+// Contract with the service (routes, payloads, job fields): must match
+// API_VERSION in autosync-service/autosync/config.py.
+export const SERVICE_API_VERSION = 2;
+
+export type Health = {
+    up: boolean,
+    // false when the service answers with another API version (or none).
+    compatible: boolean,
+    apiVersion?: number,
+};
 
 const POLL_INTERVAL_MS = 1000;
 const REQUEST_TIMEOUT_MS = 10000;
@@ -100,12 +124,13 @@ const request = async <T>(base: string, path: string, init: RequestInit = {}, si
     }
 };
 
-export const checkHealth = async (base: string): Promise<boolean> => {
+export const checkHealth = async (base: string): Promise<Health> => {
     try {
-        const health = await request<{ ok: boolean }>(base, '/health');
-        return health.ok === true;
+        const health = await request<{ ok: boolean, apiVersion?: number }>(base, '/health');
+        const apiVersion = typeof health.apiVersion === 'number' ? health.apiVersion : undefined;
+        return { up: health.ok === true, compatible: apiVersion === SERVICE_API_VERSION, apiVersion };
     } catch {
-        return false;
+        return { up: false, compatible: true };
     }
 };
 
@@ -114,6 +139,15 @@ export const startSync = (base: string, payload: SyncPayload, signal?: AbortSign
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+    }, signal);
+};
+
+// The player moved (seek, or simply playback): the service reads next where it is.
+export const sendPosition = (base: string, jobId: string, position: PlayerPosition, signal?: AbortSignal) => {
+    return request<{ ok: boolean }>(base, `/jobs/${encodeURIComponent(jobId)}/position`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(position),
     }, signal);
 };
 

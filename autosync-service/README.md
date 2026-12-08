@@ -38,35 +38,62 @@ Le résultat est un SRT servi sur `/result/<clé>.srt`.
 
 | Mode | Référence lue | alass | Usage |
 | --- | --- | --- | --- |
-| `auto` (défaut) | comme `samples`, puis toute la piste si une coupure apparaît ou si les extraits sont peu fiables (voir le garde-fou ci-dessous) ; en repli audio, toute la piste d'emblée | selon l'étape | usage courant |
+| `auto` (défaut) | piste texte : calage progressif, d'abord autour de la position de lecture (voir plus bas) ; repli audio : toute la piste, ou les extraits au-delà du garde-fou | par extrait | usage courant |
 | `samples` | 3 fenêtres de 2 min à 5 %, 48 % et 85 % de la vidéo, élargies à 4 min si besoin | sans coupures, détection du framerate | analyse rapide seule |
 | `window` | les 15 premières minutes | sans coupures, détection du framerate | flux où le seek ne marche pas |
 | `full` | toute la piste | avec coupures | montages différents ; lit tout le fichier |
 
 Les extraits de 2 min ne sont élargis à 4 min que si une fenêtre a moins de 8
-répliques de référence (ou moins de 25 en tout). Si les fenêtres donnent des
-décalages différents de plus de 400 ms avec assez de répliques chacune (coupure
-probable), ou si les répliques correspondent mal, `auto` passe directement à
-l'analyse complète. Garde-fou :
+répliques de référence (ou moins de 25 en tout).
+
+**Calage progressif (`auto` avec une piste texte).** L'UI envoie la position de
+lecture avec la demande, puis à chaque saut (seek) et toutes les 15 s
+(`POST /jobs/<jobId>/position`). Ordre de calcul :
+1. **Scène en cours.** Un extrait centré sur la position, élargi pas à pas
+   (25 s de rayon, puis 30, 35... jusqu'à 2 min) jusqu'à un décalage net : tous
+   les décalages sont essayés sur ±`first_max_shift_s` (600 s) par pas de 250 ms,
+   le meilleur doit battre nettement celui qui arrive ensuite à plus de 3 s
+   (contraste), puis alass l'affine sur ±5 s. Ce décalage est appliqué tout de
+   suite à tout le fichier (toast « Calé sur la scène en cours »).
+2. **Partie à venir.** Des extraits de `progressive_window_s` (60 s) tous les
+   `progressive_spacing_s` (360 s) après la position, en avançant, chacun cherché
+   autour du décalage de ses voisins (±`cut_search_max_shift_s`). Deux extraits
+   voisins en désaccord encadrent une coupure : un extrait est lu au milieu,
+   jusqu'à une précision de `cut_search_precision_s` (60 s), puis les répliques de
+   référence placent la coupure une par une. Une zone nouvelle n'est retenue que
+   si un extrait voisin la confirme (dialogue répétitif). Le ratio de framerate
+   n'est changé que s'il range les extraits en deux fois moins de zones, ou réduit
+   la dérive de 500 ms au moins sur 10 min et 3 extraits.
+3. **Partie déjà vue**, en partant de la position vers le début.
+4. **Analyse complète** seulement si les zones restent peu fiables à la fin
+   (coupure imprécise, trop peu d'extraits fiables), avec le garde-fou ci-dessous ;
+   sinon les zones sont le résultat final.
+
+Un saut pendant le calcul fait passer la nouvelle position en premier (toast
+« Calé sur la nouvelle position »). Chaque résultat intermédiaire est appliqué au
+fil de l'eau sans couper la lecture, délai manuel à 0, seulement si une réplique
+bouge de plus de 50 ms : tout de suite pour la scène, après un saut, ou si le
+changement touche les `interim_horizon_s` (600 s) qui suivent la position ;
+sinon au plus toutes les `interim_min_interval_s` (30 s). Le player ne sait pas
+retirer une piste ajoutée : chaque résultat intermédiaire est une entrée de plus
+dans le menu (« FR · synchro auto (partiel N) »), le résultat final garde le
+nom « FR · synchro auto ». Si un autre sous-titre a été choisi entre-temps, le
+résultat est ajouté sans être sélectionné.
+
+Garde-fou de l'analyse complète :
 - fichier de moins de `auto_full_max_bytes` (8 Go par défaut) : analyse complète ;
 - au-delà, si la piste de référence est indexée dans les Cues d'un fichier
   distant (debrid), c'est la durée estimée de la lecture ciblée qui décide :
   analyse complète si elle est sous `auto_full_max_targeted_s` (600 s, soit
-  10 min), sinon correction par zones. Le rapport donne la décision et
+  10 min), sinon zones et un avertissement. Le rapport donne la décision et
   l'estimation (`autoFull`) ;
-- sinon (piste non indexée, torrent, repli audio) : pas d'analyse complète
-  d'office, le toast la propose avec la taille à lire (ou la durée estimée).
+- sinon (piste non indexée, torrent) : pas d'analyse complète d'office, le toast
+  la propose avec la taille à lire (ou la durée estimée).
 
-**Pendant un long calcul.** Un toast de progression donne l'étape et, quand le
-service la connaît, le temps restant estimé (lecture ciblée : mesuré au fil des
-requêtes ; ffmpeg : taille / débit). Il est remplacé au changement d'étape ou au
-plus toutes les 10 s. Avant l'analyse complète d'`auto`, le résultat obtenu
-jusque-là (zones si la lecture ciblée est possible, sinon les extraits) est
-appliqué tout de suite comme résultat provisoire (toast « provisoire »). À la fin,
-le résultat définitif le remplace sans couper la lecture, avec le délai manuel à
-0 ; s'il est identique au provisoire à 50 ms près sur chaque réplique, la piste
-n'est pas rechargée. Si un autre sous-titre a été choisi entre-temps, le
-définitif est ajouté sans être sélectionné.
+**Pendant un long calcul.** Un toast de progression donne l'étape (« Partie à
+venir : extrait vers 1 h 12 », « Localisation d'une coupure vers 27 min »...) et,
+quand le service la connaît, le temps restant estimé. Il est remplacé au
+changement d'étape ou au plus toutes les 10 s.
 
 En repli audio, `auto` lance l'analyse complète sans passer par les extraits,
 avec le même garde-fou : au-delà de `auto_full_max_bytes`, il fait les extraits
@@ -119,7 +146,12 @@ atteint, il le dit et propose l'analyse complète.
 **Lecture ciblée (Cues Matroska).** mkvmerge indexe chaque bloc d'une piste de
 sous-titres dans les Cues (position et durée). Quand la piste de référence y
 figure, le service lit l'index (quelques dizaines de Kio) puis seulement les
-blocs voulus, environ 1 Kio chacun, au lieu de toute la vidéo de la fenêtre :
+blocs voulus, environ 1 Kio chacun, au lieu de toute la vidéo de la fenêtre.
+L'alignement n'utilise que les temps des répliques de référence, pas leur texte :
+quand chaque point de la piste a sa durée (`CueDuration`, écrite par mkvmerge),
+les temps viennent de l'index seul, sans lire un seul bloc
+(`index_timings_only`, oui par défaut). Le rapport compte ces lectures dans
+`indexRead.timingReads`. Sinon :
 - extraits et localisation des coupures : toujours en lecture ciblée ; le budget
   `cut_search_max_bytes` ne vaut alors plus que pour les fichiers non indexés ;
 - analyse complète : lecture ciblée ou ffmpeg selon l'estimation la plus courte
@@ -182,7 +214,9 @@ VIDEO est un fichier local ou une URL http(s). Options : `--mode samples|window|
 Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` égal à
 `127.0.0.1:<port>` ou `localhost:<port>`. Sinon : 403.
 
-- `GET /health` renvoie `{ok, version, missing, defaultMode, running}`.
+- `GET /health` renvoie `{ok, version, apiVersion, missing, defaultMode, running}`.
+  `apiVersion` (2) change quand l'API change de façon incompatible : l'UI le
+  compare au sien et prévient par un toast en cas d'écart.
 - `POST /sync` avec
   ```json
   {
@@ -190,12 +224,20 @@ Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` éga
     "subtitle": {"url": "..."} ou {"bodyBase64": "...", "name": "fichier.srt"} ou {"body": "..."},
     "mode": "samples",
     "options": {"sampleMinutes": 4, "samplePositions": [0.05, 0.48, 0.85], "windowMinutes": 15},
-    "audio": {"ordinal": 1, "lang": "kor", "label": "Original"}
+    "audio": {"ordinal": 1, "lang": "kor", "label": "Original"},
+    "position": {"ms": 5400000, "playing": true}
   }
   ```
-  renvoie un job : `{jobId, status, step}`.
-- `GET /jobs/<jobId>` renvoie `{status: queued|running|done|error, step, error?, result?}`.
+  renvoie un job : `{jobId, status, step}`. `position` : temps du player (0 à
+  48 h), pour le calage progressif.
+- `POST /jobs/<jobId>/position` avec `{"ms": ..., "playing": ...}` : nouvelle
+  position (saut, ou rappel toutes les 15 s). Un saut de plus de 5 s par
+  rapport à la position attendue fait passer cette zone en premier.
+- `GET /jobs/<jobId>` renvoie `{status: queued|running|done|error, step, error?, interim?, result?}`.
   `result` contient `summary` (texte du toast), `srtUrl` et le `report` complet.
+  Pendant le calcul, `interim` donne le dernier résultat intermédiaire :
+  `{seq, reason: scene|seek|ahead|progress, summary, srtUrl, report}` (fichier
+  supprimé à la fin du job).
 - `GET /result/<clé>.srt` renvoie le sous-titre corrigé.
 
 ## Sécurité
@@ -226,7 +268,11 @@ Réglages de lecture : `auto_full_max_bytes` (8 Go), `cut_search_max_bytes`
 `index_read` (lecture ciblée, oui), `index_max_requests_per_s` (4),
 `index_max_bytes_per_s` (4 Mo), `index_max_retries` (4), `index_backoff_s` (1),
 `assumed_throughput_bytes_per_s` (30 Mo/s, tant que rien n'est mesuré),
-`auto_full_max_targeted_s` (600).
+`auto_full_max_targeted_s` (600), `index_timings_only` (oui).
+
+Calage progressif : `progressive_window_s` (60), `progressive_spacing_s` (360),
+`first_max_shift_s` (600), `interim_horizon_s` (600),
+`interim_min_interval_s` (30).
 
 ## Cache et logs
 
@@ -283,7 +329,9 @@ Lecture ciblée : mêmes répliques qu'ffmpeg sur chaque piste texte de `test.mk
 un faux identifiant de bloc dans l'en-tête du cluster sans lecture énorme,
 puis un serveur HTTP local qui se comporte mal exprès (429, 403, Range ignoré,
 réponse trop longue) : nouvelle tentative, refus sans lire le corps, coupure de
-la connexion, plafond de débit, et retour à ffmpeg avec le même résultat.
+la connexion, plafond de débit, et retour à ffmpeg avec le même résultat ; enfin
+les temps lus dans l'index seul, identiques à ceux des blocs, et une synchro qui
+ne fait plus que les requêtes de l'index.
 
 Repli audio (Windows uniquement, voix System.Speech). Le premier crée
 `test_audio.mkv` sans sous-titres, avec deux pistes audio : 0 rus par défaut (voix
@@ -333,3 +381,44 @@ référence, par tranche (`compareRegionsMin` dans `case.json`), et écart répl
 par réplique. Test 1 (98 Go, FR d'une autre release) : 4 zones (+15,1, +108,7,
 +128,3, +141,9 s, ratio 24/23,976) contre +14,7, +108,7, +128,3, +141,9 s en
 complet ciblé, 87 % des répliques à moins de 750 ms contre 88 %.
+
+### Calage progressif : mesures
+
+```powershell
+.venv\Scripts\python tests\replay_progressive.py --positions 10,30,50,70,90,110,130,150
+```
+
+Rejoue le calage progressif du test 1 sans la vidéo, en comptant chaque bloc lu
+comme une requête au plafond (4 par seconde) : c'est le cas d'un fichier dont
+l'index n'a pas les durées. `--seek 6:120` simule un saut après 6 lectures.
+
+```powershell
+.venv\Scripts\python tests\real_progressive.py URL CANDIDAT.srt --position 90 --reference REF.srt --cold
+```
+
+Même calcul sur le vrai flux, dans ce processus (pas besoin du service) : temps
+jusqu'au premier calage, jusqu'à la partie à venir calée, total, requêtes.
+`--truth` compare à une vérité réplique par réplique, `--seek 20:120` simule un
+saut, `--cold` relit l'index.
+
+Mesures du 8 décembre 2026 sur Real-Debrid, index relu à chaque fois (« à froid ») :
+
+| Cas | Position | Premier calage | Partie à venir | Total | Requêtes | Qualité |
+| --- | --- | --- | --- | --- | --- | --- |
+| Test 1, 98 Go, 2 h 57, 4 zones | 30 min | 3,3 s | 4,2 s | 4,6 s | 7 | 87 % (complet ciblé : 88 %) |
+| Test 1 | 90 min | 3,6 s | 4,7 s | 5,4 s | 7 | 88 % |
+| Test 1 | 150 min | 3,6 s | 3,6 s | 4,9 s | 7 | 88 % |
+| Épisode, 2 coupures | 15 min | 2,2 s | 2,4 s | 2,6 s | 7 | écart max 5 ms |
+
+Qualité du test 1 : part des répliques à moins de 750 ms d'une réplique de
+référence (les deux releases ne découpent pas les répliques pareil, 88 % est
+le plafond du complet). Les 7 requêtes sont celles de l'index (2,5 Mo pour les
+41 pistes du test 1). Le premier calage est presque entièrement ce temps
+d'ouverture (ffprobe 0,5 s, index 2,6 s).
+
+Avant les temps tirés de l'index (un bloc lu par réplique, au plafond) : test 1
+à 30 min, premier calage 7,4 s, partie à venir 91,5 s, total 135 s, 533 requêtes ;
+à 90 min (dialogue clairsemé), premier calage 14,9 s, total 151 s, 595 requêtes ;
+saut de 30 à 120 min après 20 s, calage à la nouvelle position 4,8 s après le
+saut. Épisode : premier calage 4,0 s, total 49 s, 195 requêtes. Ce chemin reste
+celui des fichiers dont l'index n'a pas les durées.
