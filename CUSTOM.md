@@ -389,4 +389,6 @@ l'événement est ignoré, rien ne casse ; le service du dépôt l'a tout de sui
 
 ### État
 
-En test (dev local, 2026-12-08).
+Commits sur `autosync` (un par point). Test dans la coquille réussi le
+2026-12-08 (dev local), poussé, Action lancée à la main. Pour le journal, le
+service installé attend `launcher\update-service.ps1`.
