@@ -80,14 +80,9 @@
                 "combos": [["G"], ["H"]]
             },
             {
-                "name": "speed",
-                "label": "SETTINGS_SHORTCUT_PLAYBACK_SPEED",
-                "combos": [["["], ["]"]]
-            },
-            {
                 "name": "persoSpeed",
                 "label": "Vitesse -0,1 / +0,1",
-                "combos": [["S"], ["D"]]
+                "combos": [["S"], ["D"], ["["], ["]"]]
             },
             {
                 "name": "videoScale",

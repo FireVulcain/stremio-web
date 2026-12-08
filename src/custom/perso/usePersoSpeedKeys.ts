@@ -1,7 +1,9 @@
-// Fork addition: D and S step the speed by 0.1, with an indicator. See CUSTOM.md.
+// Fork addition: D/S and [/] step the speed by 0.1, with an indicator. See CUSTOM.md.
 //
-// Shortcut `persoSpeed` in shortcuts.json: combo 0 is S (slower), combo 1 is D
-// (faster). The provider already ignores keys typed in a text field.
+// Shortcut `persoSpeed` in shortcuts.json: even combos slow down (S, [), odd
+// ones speed up (D, ]). It replaces upstream's `speed` ([ and ], 0.25 steps),
+// removed from shortcuts.json. The provider already ignores keys typed in a
+// text field.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useShortcut } from 'stremio/common';
@@ -18,32 +20,28 @@ export const OSD_DURATION_MS = 2000;
 // quick presses add up instead of all starting from the same value.
 const PENDING_MS = 400;
 
-const KEY_CODES = ['KeyS', 'KeyD'];
-
 const usePersoSpeedKeys = (video: VideoLike, enabled: boolean) => {
     const [osdSpeed, setOsdSpeed] = useState<number | null>(null);
     const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const pending = useRef<{ speed: number, at: number } | null>(null);
-    // The key whose press was taken here. A repeat of any other is ignored:
-    // holding Shift+D (details) and letting go of Shift first keeps D
-    // repeating without Shift, which must not start changing the speed.
-    const armed = useRef<string | null>(null);
+    // The combo whose press was taken here, until any key is released. A
+    // repeat of anything else is ignored: holding Shift+D (details) and
+    // letting go of Shift first keeps D repeating without Shift, which must
+    // not start changing the speed.
+    const armed = useRef<number | null>(null);
 
     const realSpeed = video.state.playbackSpeed;
     const { setPlaybackSpeed } = video;
 
     useEffect(() => {
-        const onKeyUp = (event: KeyboardEvent) => {
-            if (event.code === armed.current) armed.current = null;
-        };
-        const onBlur = () => {
+        const disarm = () => {
             armed.current = null;
         };
-        window.addEventListener('keyup', onKeyUp);
-        window.addEventListener('blur', onBlur);
+        window.addEventListener('keyup', disarm);
+        window.addEventListener('blur', disarm);
         return () => {
-            window.removeEventListener('keyup', onKeyUp);
-            window.removeEventListener('blur', onBlur);
+            window.removeEventListener('keyup', disarm);
+            window.removeEventListener('blur', disarm);
         };
     }, []);
 
@@ -52,14 +50,13 @@ const usePersoSpeedKeys = (video: VideoLike, enabled: boolean) => {
     }, []);
 
     const onShortcut = useCallback((combo: number, _key: string, repeat: boolean) => {
-        const code = KEY_CODES[combo];
-        if (repeat && armed.current !== code) return;
-        armed.current = code;
+        if (repeat && armed.current !== combo) return;
+        armed.current = combo;
         if (realSpeed === null) return;
 
         const now = Date.now();
         const base = pending.current !== null && now - pending.current.at < PENDING_MS ? pending.current.speed : realSpeed;
-        const speed = stepSpeed(base, combo === 0 ? -1 : 1);
+        const speed = stepSpeed(base, combo % 2 === 0 ? -1 : 1);
         pending.current = { speed, at: now };
         setPlaybackSpeed(speed);
 
