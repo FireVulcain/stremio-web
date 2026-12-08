@@ -1,0 +1,182 @@
+"""ffprobe and ffmpeg wrappers.
+
+Every call uses an argument list (never a shell) and a protocol whitelist.
+Remote inputs only get network protocols; local files are only reachable from
+the CLI, which passes allow_file=True.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import Settings
+
+log = logging.getLogger("autosync.media")
+
+NETWORK_PROTOCOLS = "http,https,tcp,tls,crypto"
+TEXT_SUBTITLE_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text"}
+IMAGE_SUBTITLE_CODECS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"}
+ENGLISH = {"eng", "en", "english"}
+
+
+class MediaError(RuntimeError):
+    pass
+
+
+@dataclass
+class SubtitleTrack:
+    index: int  # absolute stream index in the container
+    sub_index: int  # index among subtitle streams (for -map 0:s:N)
+    codec: str
+    language: str
+    title: str
+    forced: bool
+    hearing_impaired: bool
+
+    @property
+    def is_text(self) -> bool:
+        return self.codec in TEXT_SUBTITLE_CODECS
+
+    def describe(self) -> dict:
+        return {
+            "index": self.index,
+            "codec": self.codec,
+            "language": self.language or None,
+            "title": self.title or None,
+            "forced": self.forced,
+        }
+
+
+@dataclass
+class ProbeResult:
+    duration_ms: int | None
+    subtitles: list[SubtitleTrack]
+    has_audio: bool
+
+
+def _input_args(source: str, allow_file: bool) -> list[str]:
+    protocols = NETWORK_PROTOCOLS + (",file" if allow_file else "")
+    args = ["-protocol_whitelist", protocols]
+    if source.startswith(("http://", "https://")):
+        args += [
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_delay_max", "5",
+            "-rw_timeout", "20000000",
+        ]
+    return args
+
+
+def run(args: list[str], timeout: int, what: str) -> subprocess.CompletedProcess:
+    started = time.monotonic()
+    log.debug("run %s: %s", what, " ".join(args))
+    try:
+        result = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise MediaError(f"{what}: timeout after {timeout} s") from error
+    elapsed = time.monotonic() - started
+    if result.returncode != 0:
+        tail = result.stderr.decode("utf-8", errors="replace").strip().splitlines()[-3:]
+        raise MediaError(f"{what}: exit code {result.returncode}: {' | '.join(tail)}")
+    log.info("%s done in %.1f s", what, elapsed)
+    return result
+
+
+def probe(settings: Settings, source: str, allow_file: bool = False) -> ProbeResult:
+    args = [settings.ffprobe, "-v", "error", *_input_args(source, allow_file),
+            "-show_streams", "-show_format", "-of", "json", source]
+    data = json.loads(run(args, settings.timeout_probe_s, "ffprobe").stdout or b"{}")
+    duration = data.get("format", {}).get("duration")
+    subtitles: list[SubtitleTrack] = []
+    has_audio = False
+    for stream in data.get("streams", []):
+        kind = stream.get("codec_type")
+        if kind == "audio":
+            has_audio = True
+        if kind != "subtitle":
+            continue
+        tags = {key.lower(): value for key, value in (stream.get("tags") or {}).items()}
+        disposition = stream.get("disposition") or {}
+        title = tags.get("title", "")
+        lowered = title.lower()
+        subtitles.append(SubtitleTrack(
+            index=stream["index"],
+            sub_index=len(subtitles),
+            codec=(stream.get("codec_name") or "").lower(),
+            language=(tags.get("language") or "").lower(),
+            title=title,
+            forced=bool(disposition.get("forced")) or "forced" in lowered,
+            hearing_impaired=bool(disposition.get("hearing_impaired")) or "sdh" in lowered or "cc" == lowered.strip(),
+        ))
+    return ProbeResult(
+        duration_ms=int(float(duration) * 1000) if duration else None,
+        subtitles=subtitles,
+        has_audio=has_audio,
+    )
+
+
+def choose_reference_track(tracks: list[SubtitleTrack]) -> SubtitleTrack | None:
+    """English first, regular before SDH, forced tracks last; text tracks only."""
+    text_tracks = [track for track in tracks if track.is_text]
+    if not text_tracks:
+        return None
+
+    def rank(track: SubtitleTrack) -> tuple:
+        return (
+            track.forced,
+            track.language not in ENGLISH,
+            track.hearing_impaired,
+            track.sub_index,
+        )
+
+    return sorted(text_tracks, key=rank)[0]
+
+
+def extract_subtitle_window(settings: Settings, source: str, track: SubtitleTrack, output: Path,
+                            start_ms: int | None, duration_ms: int | None, allow_file: bool = False) -> None:
+    """Extract one subtitle track to SRT, keeping the original timestamps.
+
+    With start_ms, ffmpeg seeks in the input (fast, uses the container index).
+    -copyts keeps absolute times, so windows can be merged without math.
+    """
+    args = [settings.ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y", *_input_args(source, allow_file)]
+    if start_ms is not None and start_ms > 0:
+        args += ["-ss", f"{start_ms / 1000:.3f}"]
+    if duration_ms is not None:
+        args += ["-t", f"{duration_ms / 1000:.3f}"]
+    args += ["-copyts", "-i", source, "-map", f"0:{track.index}", "-c:s", "srt", "-f", "srt", str(output)]
+    timeout = settings.timeout_full_s if duration_ms is None else settings.timeout_window_s
+    run(args, timeout, f"ffmpeg subtitle track {track.index} window {start_ms}+{duration_ms}")
+
+
+def extract_audio_window(settings: Settings, source: str, output: Path,
+                         start_ms: int | None, duration_ms: int | None, allow_file: bool = False) -> None:
+    args = [settings.ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y", *_input_args(source, allow_file)]
+    if start_ms is not None and start_ms > 0:
+        args += ["-ss", f"{start_ms / 1000:.3f}"]
+    if duration_ms is not None:
+        args += ["-t", f"{duration_ms / 1000:.3f}"]
+    args += ["-i", source, "-map", "0:a:0", "-vn", "-sn", "-ac", "1", "-ar", "16000",
+             "-c:a", "pcm_s16le", str(output)]
+    timeout = settings.timeout_full_s if duration_ms is None else settings.timeout_window_s
+    run(args, timeout, f"ffmpeg audio window {start_ms}+{duration_ms}")
+
+
+def convert_to_srt(settings: Settings, source: Path, output: Path) -> None:
+    """Convert a local ASS/SSA/VTT/MicroDVD file to SRT with ffmpeg."""
+    args = [settings.ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-protocol_whitelist", "file", "-sub_charenc", "UTF-8",
+            "-i", str(source), "-c:s", "srt", "-f", "srt", str(output)]
+    run(args, settings.timeout_probe_s, f"ffmpeg convert {source.suffix} to srt")

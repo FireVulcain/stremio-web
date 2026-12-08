@@ -1,0 +1,390 @@
+"""HTTP API for the Stremio web UI.
+
+Security model:
+- listens on 127.0.0.1 only;
+- every request must carry an Origin from the allow list (preflight or not),
+  and a Host header naming the loopback address (blocks DNS rebinding);
+- the video URL must be http(s) and point at the streaming server or at the
+  host of the stream the player knows;
+- ffmpeg/ffprobe run with a network-only protocol whitelist, without a shell;
+- request bodies, downloaded subtitles and the number of jobs are capped.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gzip
+import hashlib
+import io
+import ipaddress
+import json
+import logging
+import re
+import shutil
+import tempfile
+import time
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+
+from .config import HOST, VERSION, Settings, load_settings
+from .logs import setup_logging
+from .pipeline import MODES, SyncError, SyncRequest, VideoSource, run_sync, summary
+
+log = logging.getLogger("autosync.server")
+
+JOB_HISTORY = 100
+KEY_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+
+
+class BadRequest(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass
+class Job:
+    id: str
+    result_key: str
+    lock_key: str = ""  # key used to deduplicate identical running jobs
+    status: str = "queued"  # queued, running, done, error
+    step: str = "En attente"
+    error: str | None = None
+    report: dict | None = None
+    created: float = field(default_factory=time.time)
+
+    def to_dict(self, base_url: str) -> dict:
+        data = {"jobId": self.id, "status": self.status, "step": self.step}
+        if self.error:
+            data["error"] = self.error
+        if self.report is not None:
+            data["result"] = {
+                "summary": summary(self.report),
+                "srtUrl": f"{base_url}/result/{self.result_key}.srt",
+                "report": self.report,
+            }
+        return data
+
+
+def _host_port(url: str) -> tuple[str, int] | None:
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return parts.hostname.lower(), port
+
+
+def _is_loopback(hostname: str) -> bool:
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+class _SafeRedirects(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme not in ("http", "https"):
+            raise BadRequest("Redirection refusée pour le sous-titre.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or load_settings()
+    app = FastAPI(title="Stremio autosync", version=VERSION, docs_url=None, redoc_url=None, openapi_url=None)
+    allowed_origins = set(settings.allowed_origins)
+    allowed_hosts = {f"127.0.0.1:{settings.port}", f"localhost:{settings.port}"}
+    base_url = f"http://127.0.0.1:{settings.port}"
+    results_dir = settings.data_path / "results"
+    references_dir = settings.data_path / "references"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    jobs: dict[str, Job] = {}
+    active_by_key: dict[str, str] = {}
+    semaphore = asyncio.Semaphore(settings.max_concurrent_jobs)
+    opener = urllib.request.build_opener(_SafeRedirects)
+
+    # ---- CORS, Origin and Host enforcement ---------------------------------
+
+    def cors_headers(origin: str) -> dict:
+        return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        origin = request.headers.get("origin", "").rstrip("/")
+        host = request.headers.get("host", "").lower()
+        if host not in allowed_hosts:
+            log.warning("refused: host %r", host)
+            return JSONResponse({"error": "Host refusé"}, status_code=403)
+        if origin not in allowed_origins:
+            log.warning("refused: origin %r on %s %s", origin, request.method, request.url.path)
+            return JSONResponse({"error": "Origin refusée"}, status_code=403)
+        if request.method == "OPTIONS":
+            headers = cors_headers(origin)
+            headers.update({
+                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type",
+                "Access-Control-Max-Age": "600",
+            })
+            if request.headers.get("access-control-request-private-network", "").lower() == "true":
+                headers["Access-Control-Allow-Private-Network"] = "true"
+            return Response(status_code=204, headers=headers)
+        response = await call_next(request)
+        response.headers.update(cors_headers(origin))
+        return response
+
+    @app.exception_handler(BadRequest)
+    async def bad_request(_request: Request, error: BadRequest):
+        return JSONResponse({"error": str(error)}, status_code=error.status)
+
+    # ---- validation ---------------------------------------------------------
+
+    def validate_video(video: dict) -> VideoSource:
+        url = video.get("url")
+        if not isinstance(url, str) or len(url) > 8192:
+            raise BadRequest("URL vidéo manquante.")
+        target = _host_port(url)
+        if target is None:
+            raise BadRequest("URL vidéo refusée : http(s) uniquement.")
+        allowed = {hp for hp in (_host_port(s) for s in settings.streaming_servers) if hp}
+        server_url = video.get("streamingServerUrl")
+        if isinstance(server_url, str):
+            server = _host_port(server_url)
+            if server and _is_loopback(server[0]):
+                allowed.add(server)
+        stream_url = video.get("streamUrl")
+        if isinstance(stream_url, str):
+            origin_host = _host_port(stream_url)
+            if origin_host:
+                allowed.add(origin_host)
+        if target not in allowed:
+            log.warning("refused video host %s (allowed %s)", target, sorted(allowed))
+            raise BadRequest("URL vidéo refusée : hôte non autorisé.", 403)
+        key = video.get("key")
+        if not isinstance(key, str) or not key or len(key) > 1024:
+            key = url.split("?")[0]
+        return VideoSource(url=url, key="api:" + hashlib.sha256(key.encode()).hexdigest())
+
+    def download_subtitle(url: str) -> bytes:
+        if _host_port(url) is None:
+            raise BadRequest("URL de sous-titre refusée : http(s) uniquement.")
+        request = urllib.request.Request(url, headers={"User-Agent": "stremio-autosync", "Accept-Encoding": "gzip"})
+        limit = settings.max_subtitle_bytes
+        try:
+            with opener.open(request, timeout=settings.timeout_download_s) as response:
+                data = response.read(limit + 1)
+                encoding = response.headers.get("Content-Encoding", "")
+        except BadRequest:
+            raise
+        except Exception as error:  # noqa: BLE001 - reported to the user
+            raise SyncError(f"Téléchargement du sous-titre impossible ({error}).") from error
+        if len(data) > limit:
+            raise SyncError("Sous-titre trop volumineux.")
+        if encoding == "gzip" or data[:2] == b"\x1f\x8b":
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as unzipped:
+                data = unzipped.read(limit + 1)
+            if len(data) > limit:
+                raise SyncError("Sous-titre trop volumineux.")
+        return data
+
+    def parse_options(payload: dict) -> dict:
+        options = payload.get("options") or {}
+        result: dict = {}
+        if "sampleMinutes" in options:
+            value = float(options["sampleMinutes"])
+            if not 1 <= value <= 15:
+                raise BadRequest("sampleMinutes hors limites (1 à 15).")
+            result["sample_minutes"] = value
+        if "samplePositions" in options:
+            positions = [float(p) for p in options["samplePositions"]]
+            if not 1 <= len(positions) <= 6 or any(not 0 <= p <= 1 for p in positions):
+                raise BadRequest("samplePositions invalides.")
+            result["sample_positions"] = positions
+        if "windowMinutes" in options:
+            value = float(options["windowMinutes"])
+            if not 1 <= value <= 60:
+                raise BadRequest("windowMinutes hors limites (1 à 60).")
+            result["window_minutes"] = value
+        return result
+
+    async def read_json(request: Request) -> dict:
+        limit = settings.max_subtitle_bytes + 64 * 1024
+        length = request.headers.get("content-length")
+        if length and int(length) > limit:
+            raise BadRequest("Requête trop volumineuse.", 413)
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > limit:
+                raise BadRequest("Requête trop volumineuse.", 413)
+        try:
+            payload = json.loads(body)
+        except ValueError as error:
+            raise BadRequest("JSON invalide.") from error
+        if not isinstance(payload, dict):
+            raise BadRequest("JSON invalide.")
+        return payload
+
+    # ---- jobs ---------------------------------------------------------------
+
+    def prune_jobs() -> None:
+        if len(jobs) <= JOB_HISTORY:
+            return
+        finished = sorted((j for j in jobs.values() if j.status in ("done", "error")), key=lambda j: j.created)
+        for job in finished[: len(jobs) - JOB_HISTORY]:
+            jobs.pop(job.id, None)
+
+    async def execute(job: Job, request: SyncRequest, subtitle_url: str | None) -> None:
+        job_log = logging.getLogger(f"autosync.job.{job.id[:8]}")
+        try:
+            async with semaphore:
+                job.status = "running"
+                job_log.info("start: mode %s", request.mode)
+
+                def progress(step: str) -> None:
+                    job.step = step
+                    job_log.info("step: %s", step)
+
+                if subtitle_url:
+                    progress("Téléchargement du sous-titre")
+                    request.subtitle = await asyncio.to_thread(download_subtitle, subtitle_url)
+                    cached = load_cached(request.result_key())
+                    if cached:
+                        finish(job, cached, request.result_key())
+                        return
+                workdir = Path(tempfile.mkdtemp(prefix="autosync-"))
+                try:
+                    report, srt = await asyncio.to_thread(
+                        run_sync, settings, request, workdir, references_dir, progress)
+                finally:
+                    shutil.rmtree(workdir, ignore_errors=True)
+                key = request.result_key()
+                (results_dir / f"{key}.srt").write_text(srt, encoding="utf-8", newline="\n")
+                (results_dir / f"{key}.json").write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+                finish(job, report, key)
+        except (SyncError, BadRequest) as error:
+            job.status, job.error, job.step = "error", str(error), "Échec"
+            job_log.warning("failed: %s", error)
+        except Exception as error:  # noqa: BLE001
+            job.status, job.error, job.step = "error", f"Erreur interne : {error}", "Échec"
+            job_log.exception("crashed")
+        finally:
+            active_by_key.pop(job.lock_key, None)
+
+    def finish(job: Job, report: dict, key: str) -> None:
+        job.result_key = key
+        job.report = report
+        job.status, job.step = "done", "Terminé"
+        log.info("job %s done: %s", job.id[:8], summary(report))
+
+    def load_cached(key: str) -> dict | None:
+        srt, meta = results_dir / f"{key}.srt", results_dir / f"{key}.json"
+        if srt.is_file() and meta.is_file():
+            report = json.loads(meta.read_text(encoding="utf-8"))
+            report["cached"] = True
+            return report
+        return None
+
+    # ---- routes -------------------------------------------------------------
+
+    @app.get("/health")
+    async def health():
+        return {
+            "ok": not settings.check_binaries(),
+            "version": VERSION,
+            "missing": settings.check_binaries(),
+            "defaultMode": settings.default_mode,
+            "running": sum(1 for j in jobs.values() if j.status == "running"),
+        }
+
+    @app.post("/sync")
+    async def sync(request: Request):
+        payload = await read_json(request)
+        mode = payload.get("mode") or settings.default_mode
+        if mode not in MODES:
+            raise BadRequest("Mode inconnu.")
+        video = validate_video(payload.get("video") or {})
+        subtitle = payload.get("subtitle") or {}
+        body, sub_url = subtitle.get("body"), subtitle.get("url")
+        if isinstance(body, str) and body:
+            data = body.encode("utf-8")
+            if len(data) > settings.max_subtitle_bytes:
+                raise BadRequest("Sous-titre trop volumineux.", 413)
+            sub_url = None
+        elif isinstance(sub_url, str) and sub_url:
+            if _host_port(sub_url) is None:
+                raise BadRequest("URL de sous-titre refusée : http(s) uniquement.")
+            data = b""
+        else:
+            raise BadRequest("Sous-titre manquant (url ou body).")
+
+        sync_request = SyncRequest(video=video, subtitle=data, subtitle_name=str(subtitle.get("name") or "subtitle")[:200],
+                                   mode=mode, **parse_options(payload))
+        sync_request.resolved(settings)
+        # Before the download, key on the URL; the real key is set once the bytes are known.
+        provisional_key = sync_request.result_key() if data else hashlib.sha256(
+            (sync_request.reference_key() + sub_url).encode()).hexdigest()[:32]
+
+        if data:
+            cached = load_cached(provisional_key)
+            if cached:
+                job = Job(id=uuid.uuid4().hex, result_key=provisional_key)
+                finish(job, cached, provisional_key)
+                jobs[job.id] = job
+                return job.to_dict(base_url)
+        if provisional_key in active_by_key and active_by_key[provisional_key] in jobs:
+            return jobs[active_by_key[provisional_key]].to_dict(base_url)
+        waiting = sum(1 for j in jobs.values() if j.status in ("queued", "running"))
+        if waiting >= settings.max_queued_jobs:
+            raise BadRequest("Trop de synchronisations en cours, réessaie plus tard.", 429)
+
+        job = Job(id=uuid.uuid4().hex, result_key=provisional_key, lock_key=provisional_key)
+        jobs[job.id] = job
+        active_by_key[provisional_key] = job.id
+        prune_jobs()
+        log.info("job %s queued: mode %s, video %s", job.id[:8], mode, urlsplit(video.url).hostname)
+        asyncio.get_running_loop().create_task(execute(job, sync_request, sub_url))
+        return job.to_dict(base_url)
+
+    @app.get("/jobs/{job_id}")
+    async def job_status(job_id: str):
+        job = jobs.get(job_id)
+        if job is None:
+            raise BadRequest("Job inconnu.", 404)
+        return job.to_dict(base_url)
+
+    @app.get("/result/{name}")
+    async def result(name: str):
+        key = name.removesuffix(".srt")
+        if not KEY_PATTERN.match(key):
+            raise BadRequest("Résultat inconnu.", 404)
+        path = results_dir / f"{key}.srt"
+        if not path.is_file():
+            raise BadRequest("Résultat inconnu.", 404)
+        return FileResponse(path, media_type="application/x-subrip; charset=utf-8")
+
+    return app
+
+
+def main() -> None:
+    import uvicorn
+
+    settings = load_settings()
+    setup_logging(settings)
+    missing = settings.check_binaries()
+    if missing:
+        log.error("missing binaries: %s", ", ".join(missing))
+    log.info("listening on http://%s:%d, origins %s", HOST, settings.port, settings.allowed_origins)
+    uvicorn.run(create_app(settings), host=HOST, port=settings.port, log_level="warning", access_log=False)
+
+
+if __name__ == "__main__":
+    main()

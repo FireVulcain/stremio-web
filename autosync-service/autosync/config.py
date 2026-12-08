@@ -1,0 +1,113 @@
+"""Service settings.
+
+Defaults live here. Overrides come from `config.json` next to this package's
+parent folder, then from environment variables prefixed with `AUTOSYNC_`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+
+SERVICE_DIR = Path(__file__).resolve().parent.parent
+VERSION = "1"
+
+# The service only ever listens on the loopback interface. This is not a setting.
+HOST = "127.0.0.1"
+
+
+def _find_binary(name: str, env_var: str) -> str | None:
+    explicit = os.environ.get(env_var)
+    if explicit:
+        return explicit
+    for candidate in (SERVICE_DIR / "bin" / f"{name}.exe", SERVICE_DIR / "bin" / name):
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which(name)
+
+
+@dataclass
+class Settings:
+    port: int = 11488
+    allowed_origins: list[str] = field(default_factory=lambda: [
+        "https://firevulcain.github.io",
+        "https://localhost:8080",
+    ])
+    # Streaming servers whose host is always accepted for the video URL.
+    streaming_servers: list[str] = field(default_factory=lambda: [
+        "http://127.0.0.1:11470",
+        "http://localhost:11470",
+    ])
+    data_dir: str = str(SERVICE_DIR / "data")
+
+    # Sampling mode: several short windows spread over the video.
+    sample_minutes: float = 4.0
+    # Where each window starts, as a fraction of the video duration.
+    sample_positions: list[float] = field(default_factory=lambda: [0.05, 0.48, 0.85])
+    # Single window mode: the first N minutes.
+    window_minutes: float = 15.0
+    default_mode: str = "samples"
+
+    max_concurrent_jobs: int = 2
+    max_queued_jobs: int = 8
+    max_subtitle_bytes: int = 5 * 1024 * 1024
+
+    timeout_probe_s: int = 60
+    timeout_window_s: int = 300
+    timeout_full_s: int = 3600
+    timeout_alass_s: int = 600
+    timeout_download_s: int = 30
+
+    ffmpeg: str | None = None
+    ffprobe: str | None = None
+    alass: str | None = None
+
+    def __post_init__(self) -> None:
+        self.ffmpeg = self.ffmpeg or _find_binary("ffmpeg", "AUTOSYNC_FFMPEG")
+        self.ffprobe = self.ffprobe or _find_binary("ffprobe", "AUTOSYNC_FFPROBE")
+        self.alass = self.alass or _find_binary("alass-cli", "AUTOSYNC_ALASS") or _find_binary("alass", "AUTOSYNC_ALASS")
+
+    @property
+    def data_path(self) -> Path:
+        return Path(self.data_dir)
+
+    def check_binaries(self) -> list[str]:
+        missing = []
+        for name in ("ffmpeg", "ffprobe", "alass"):
+            if not getattr(self, name):
+                missing.append(name)
+        return missing
+
+
+def _coerce(value: str, current):
+    if isinstance(current, bool):
+        return value.lower() in ("1", "true", "yes")
+    if isinstance(current, int):
+        return int(value)
+    if isinstance(current, float):
+        return float(value)
+    if isinstance(current, list):
+        parts = [part.strip() for part in value.split(",") if part.strip()]
+        if current and isinstance(current[0], float):
+            return [float(part) for part in parts]
+        return parts
+    return value
+
+
+def load_settings() -> Settings:
+    settings = Settings()
+    config_file = SERVICE_DIR / "config.json"
+    if config_file.is_file():
+        overrides = json.loads(config_file.read_text(encoding="utf-8"))
+        for key, value in overrides.items():
+            if hasattr(settings, key):
+                setattr(settings, key, value)
+    for f in fields(Settings):
+        env_value = os.environ.get(f"AUTOSYNC_{f.name.upper()}")
+        if env_value is not None and f.name not in ("ffmpeg", "ffprobe", "alass"):
+            setattr(settings, f.name, _coerce(env_value, getattr(settings, f.name)))
+    settings.allowed_origins = [origin.rstrip("/") for origin in settings.allowed_origins]
+    return settings

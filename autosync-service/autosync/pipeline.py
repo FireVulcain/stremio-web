@@ -1,0 +1,266 @@
+"""Synchronization pipeline: reference extraction, alass, measurement, output."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import shutil
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from . import align, media, subs
+from .config import VERSION, Settings
+
+log = logging.getLogger("autosync.pipeline")
+
+MODES = ("samples", "window", "full")
+MIN_CUES = 10
+# Above this spread between window residuals, the windows disagree: there are cuts.
+WINDOW_SPREAD_WARNING_MS = 400
+
+
+class SyncError(RuntimeError):
+    """Error with a message meant for the user (French, shown in the toast)."""
+
+
+@dataclass
+class VideoSource:
+    url: str
+    key: str  # stable identity of the video, for the cache
+    allow_file: bool = False
+
+
+@dataclass
+class SyncRequest:
+    video: VideoSource
+    subtitle: bytes
+    subtitle_name: str = "subtitle"
+    mode: str = "samples"
+    sample_minutes: float | None = None
+    sample_positions: list[float] | None = None
+    window_minutes: float | None = None
+    params: dict = field(default_factory=dict)
+
+    def resolved(self, settings: Settings) -> "SyncRequest":
+        if self.mode not in MODES:
+            raise SyncError(f"Mode inconnu : {self.mode}")
+        self.sample_minutes = self.sample_minutes or settings.sample_minutes
+        self.sample_positions = self.sample_positions or settings.sample_positions
+        self.window_minutes = self.window_minutes or settings.window_minutes
+        return self
+
+    def reference_key(self) -> str:
+        parts = {"v": VERSION, "video": self.video.key, "mode": self.mode}
+        if self.mode == "samples":
+            parts.update(minutes=self.sample_minutes, positions=self.sample_positions)
+        elif self.mode == "window":
+            parts.update(minutes=self.window_minutes)
+        return _hash(json.dumps(parts, sort_keys=True).encode())
+
+    def result_key(self) -> str:
+        return _hash(self.reference_key().encode() + hashlib.sha256(self.subtitle).digest())
+
+
+def _hash(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
+Progress = Callable[[str], None]
+
+
+def _plan_windows(mode: str, duration_ms: int | None, request: SyncRequest) -> list[tuple[int, int]] | None:
+    """Return [(start_ms, duration_ms)], or None for the whole file."""
+    if mode == "full":
+        return None
+    if mode == "window" or duration_ms is None:
+        return [(0, int(request.window_minutes * 60_000))]
+    length = int(request.sample_minutes * 60_000)
+    if duration_ms < length * len(request.sample_positions) * 1.5:
+        return [(0, min(duration_ms, int(request.window_minutes * 60_000)))]
+    windows = []
+    for position in sorted(request.sample_positions):
+        start = int(max(0.0, min(position, 1.0)) * duration_ms)
+        start = min(start, duration_ms - length)
+        if windows and start < windows[-1][0] + windows[-1][1]:
+            start = windows[-1][0] + windows[-1][1]
+        if start + length <= duration_ms:
+            windows.append((start, length))
+    return windows
+
+
+def _prepare_candidate(settings: Settings, request: SyncRequest, workdir: Path) -> list[subs.Cue]:
+    text = subs.decode_bytes(request.subtitle)
+    kind = subs.detect_format(text)
+    log.info("candidate %s: format %s, %d bytes", request.subtitle_name, kind, len(request.subtitle))
+    if kind == "srt":
+        cues = subs.parse_srt(text)
+    elif kind in ("ass", "vtt", "microdvd"):
+        source = workdir / f"candidate_source.{ 'sub' if kind == 'microdvd' else kind }"
+        source.write_text(text, encoding="utf-8")
+        converted = workdir / "candidate_converted.srt"
+        media.convert_to_srt(settings, source, converted)
+        cues = subs.load_srt(converted)
+    else:
+        raise SyncError("Format de sous-titre non reconnu.")
+    if len(cues) < MIN_CUES:
+        raise SyncError("Le sous-titre sélectionné contient trop peu de répliques.")
+    return cues
+
+
+def _extract_reference(settings: Settings, request: SyncRequest, probe: media.ProbeResult,
+                       track: media.SubtitleTrack, windows: list[tuple[int, int]] | None,
+                       workdir: Path, progress: Progress) -> list[subs.Cue]:
+    video = request.video
+    if windows is None:
+        progress("Extraction de la piste de référence complète")
+        output = workdir / "reference_full.srt"
+        media.extract_subtitle_window(settings, video.url, track, output, None, None, video.allow_file)
+        return subs.load_srt(output)
+
+    cues: list[subs.Cue] = []
+    for number, (start_ms, duration_ms) in enumerate(windows, start=1):
+        progress(f"Extraction de la référence, fenêtre {number}/{len(windows)}")
+        output = workdir / f"reference_{number}.srt"
+        media.extract_subtitle_window(settings, video.url, track, output, start_ms, duration_ms, video.allow_file)
+        window_cues = subs.load_srt(output)
+        # -copyts should keep absolute times; if the demuxer reset them, shift back.
+        if start_ms > 5000 and window_cues and window_cues[-1].start < duration_ms + 5000:
+            log.warning("window %d came back with relative times, shifting by %d ms", number, start_ms)
+            for cue in window_cues:
+                cue.start += start_ms
+                cue.end += start_ms
+        kept = subs.cues_in_range(window_cues, start_ms, start_ms + duration_ms)
+        log.info("window %d: %d reference cues", number, len(kept))
+        cues.extend(kept)
+    return cues
+
+
+def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_cache: Path,
+             progress: Progress = lambda step: None) -> tuple[dict, str]:
+    """Run one synchronization. Returns (report, corrected SRT text)."""
+    request.resolved(settings)
+    started = time.monotonic()
+    timings: dict[str, float] = {}
+
+    def timed(name: str, start: float) -> None:
+        timings[name] = round(time.monotonic() - start, 2)
+
+    t = time.monotonic()
+    progress("Lecture du sous-titre")
+    candidate = _prepare_candidate(settings, request, workdir)
+    timed("candidate", t)
+
+    reference_cache.mkdir(parents=True, exist_ok=True)
+    ref_key = request.reference_key()
+    ref_srt = reference_cache / f"{ref_key}.srt"
+    ref_meta = reference_cache / f"{ref_key}.json"
+
+    if ref_srt.is_file() and ref_meta.is_file():
+        log.info("reference cache hit %s", ref_key)
+        meta = json.loads(ref_meta.read_text(encoding="utf-8"))
+        reference = subs.load_srt(ref_srt)
+        timings["reference"] = 0.0
+    else:
+        t = time.monotonic()
+        progress("Analyse de la vidéo")
+        probe = media.probe(settings, request.video.url, request.video.allow_file)
+        log.info("probe: duration %s ms, %d subtitle tracks, audio %s",
+                 probe.duration_ms, len(probe.subtitles), probe.has_audio)
+        windows = _plan_windows(request.mode, probe.duration_ms, request)
+        track = media.choose_reference_track(probe.subtitles)
+        timed("probe", t)
+
+        t = time.monotonic()
+        if track is not None:
+            log.info("reference track: %s", track.describe())
+            reference = _extract_reference(settings, request, probe, track, windows, workdir, progress)
+            method = "subtitles"
+            source = track.describe()
+        else:
+            image_tracks = [s.codec for s in probe.subtitles if not s.is_text]
+            log.info("no text subtitle track (image tracks: %s)", image_tracks)
+            raise SyncError("Aucune piste de sous-titres texte dans la vidéo (fallback audio : étape 4).")
+        timed("reference", t)
+        if len(reference) < MIN_CUES:
+            raise SyncError("La piste de référence contient trop peu de répliques dans les fenêtres analysées.")
+        meta = {
+            "method": method,
+            "source": source,
+            "windows": windows,
+            "durationMs": probe.duration_ms,
+        }
+        subs.save_srt(reference, ref_srt)
+        ref_meta.write_text(json.dumps(meta), encoding="utf-8")
+
+    windows = meta["windows"]
+    t = time.monotonic()
+    progress("Synchronisation avec alass")
+    candidate_path = workdir / "candidate.srt"
+    output_path = workdir / "output.srt"
+    subs.save_srt(candidate, candidate_path)
+    shutil.copyfile(ref_srt, workdir / "reference.srt")
+    split = request.mode == "full"
+    align.run_alass(settings, workdir / "reference.srt", candidate_path, output_path, split=split)
+    after_raw = subs.parse_srt(subs.decode_bytes(output_path.read_bytes()), raw=True)
+    timed("alass", t)
+    if len(after_raw) != len(candidate):
+        log.warning("alass returned %d cues for %d", len(after_raw), len(candidate))
+
+    correction = align.measure(candidate, after_raw)
+    corrected = sorted((cue for cue in after_raw if cue.end > cue.start), key=lambda cue: cue.start)
+    if windows:
+        check_windows = [tuple(w) for w in windows]
+    else:
+        duration = meta.get("durationMs") or (reference[-1].end if reference else 0)
+        check_windows = _plan_windows("samples", duration, request) or []
+    t = time.monotonic()
+    progress("Vérification par fenêtre")
+    checks = align.window_check(settings, reference, corrected, check_windows, workdir)
+    timed("check", t)
+
+    residuals = [c["residualMs"] for c in checks if c["residualMs"] is not None]
+    warnings = []
+    if len(residuals) >= 2 and max(residuals) - min(residuals) > WINDOW_SPREAD_WARNING_MS:
+        if request.mode == "full":
+            warnings.append("Décalages différents selon les fenêtres : résultat à vérifier.")
+        else:
+            warnings.append("Décalages différents selon les fenêtres : coupures probables, essaie l'analyse complète.")
+    rates = [c["matchRate"] for c in checks if c["matchRate"] is not None]
+    if rates and min(rates) < 0.5:
+        warnings.append("Correspondance faible sur une partie de la vidéo : résultat à vérifier.")
+
+    report = {
+        "version": VERSION,
+        "mode": request.mode,
+        "method": meta["method"],
+        "reference": meta["source"],
+        "windows": [{"startMs": w[0], "durationMs": w[1]} for w in windows] if windows else None,
+        "correction": correction.to_dict(),
+        "checks": checks,
+        "warnings": warnings,
+        "cues": len(corrected),
+        "timings": timings,
+        "elapsedS": round(time.monotonic() - started, 2),
+    }
+    log.info("result: %s", json.dumps({k: report[k] for k in ("mode", "method", "correction", "warnings")}, ensure_ascii=False))
+    return report, subs.write_srt(corrected)
+
+
+def summary(report: dict) -> str:
+    """One line in French for the toast."""
+    correction = report["correction"]
+    method = "sous-titres intégrés" if report["method"] == "subtitles" else "audio"
+    parts = [method]
+    offset = correction["offsetMs"] / 1000
+    parts.append(f"décalage {offset:+.2f} s".replace(".", ","))
+    if correction["ratioLabel"]:
+        parts.append(f"framerate {correction['ratioLabel']}")
+    elif abs(correction["ratio"] - 1) >= align.RATIO_TOLERANCE:
+        parts.append(f"ratio {correction['ratio']:.4f}".replace(".", ","))
+    if correction["splits"]:
+        offsets = ", ".join(f"{s['offset_ms'] / 1000:+.1f} s".replace(".", ",") for s in correction["segments"][:4])
+        parts.append(f"{correction['splits']} coupure(s) ({offsets})")
+    return " · ".join(parts)
