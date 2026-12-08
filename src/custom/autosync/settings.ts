@@ -12,19 +12,22 @@ export const MODE_LABELS: Record<AlassMode, string> = {
 };
 
 export const MODE_TITLES: Record<AlassMode, string> = {
-    auto: 'Extraits, puis analyse complète si une coupure est détectée ou si le résultat est peu fiable',
+    auto: 'Calage sur la scène en cours, puis la suite du film et le début ; analyse complète seulement si le résultat reste peu fiable',
     samples: 'Analyse rapide : 3 extraits (début, milieu, fin), élargis si besoin',
     window: 'Analyse des premières minutes seulement',
     full: 'Analyse complète : lit tout le fichier, gère les coupures',
 };
 
 export const DEFAULT_SERVICE_URL = 'http://127.0.0.1:11488';
+// A partial result is applied only if the final one is not ready this long after the click.
+export const DEFAULT_INTERIM_DELAY_MS = 3000;
 
 type StoredSettings = {
     serviceUrl?: string,
     mode?: AlassMode,
     sampleMinutes?: number,
     windowMinutes?: number,
+    interimDelayMs?: number,
 };
 
 const STORAGE_KEY = 'autosyncAlass';
@@ -45,6 +48,7 @@ export const loadSettings = () => {
         mode: stored.mode && MODES.includes(stored.mode) ? stored.mode : 'auto' as AlassMode,
         sampleMinutes: typeof stored.sampleMinutes === 'number' ? stored.sampleMinutes : undefined,
         windowMinutes: typeof stored.windowMinutes === 'number' ? stored.windowMinutes : undefined,
+        interimDelayMs: typeof stored.interimDelayMs === 'number' && stored.interimDelayMs >= 0 ? stored.interimDelayMs : DEFAULT_INTERIM_DELAY_MS,
     };
 };
 

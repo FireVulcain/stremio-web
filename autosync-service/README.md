@@ -70,15 +70,20 @@ lecture avec la demande, puis à chaque saut (seek) et toutes les 15 s
    sinon les zones sont le résultat final.
 
 Un saut pendant le calcul fait passer la nouvelle position en premier (toast
-« Calé sur la nouvelle position »). Chaque résultat intermédiaire est appliqué au
-fil de l'eau sans couper la lecture, délai manuel à 0, seulement si une réplique
-bouge de plus de 50 ms : tout de suite pour la scène, après un saut, ou si le
-changement touche les `interim_horizon_s` (600 s) qui suivent la position ;
-sinon au plus toutes les `interim_min_interval_s` (30 s). Le player ne sait pas
-retirer une piste ajoutée : chaque résultat intermédiaire est une entrée de plus
-dans le menu (« FR · synchro auto (partiel N) »), le résultat final garde le
-nom « FR · synchro auto ». Si un autre sous-titre a été choisi entre-temps, le
-résultat est ajouté sans être sélectionné.
+« Calé sur la nouvelle position »). Le service publie un résultat intermédiaire
+seulement si une réplique bouge de plus de 50 ms : tout de suite pour la scène,
+après un saut, ou si le changement touche les `interim_horizon_s` (600 s) qui
+suivent la position ; sinon au plus toutes les `interim_min_interval_s` (30 s).
+L'UI n'applique un résultat intermédiaire que si le résultat final n'est pas
+prêt 3 s après le clic (`interimDelayMs` dans `localStorage`, clé
+`autosyncAlass`) : un calcul rapide ne donne que le final. Chaque résultat
+appliqué recharge la piste sans couper la lecture, délai manuel à 0. Le player
+ne sait pas retirer une piste, et ignore une piste dont l'id existe déjà (pas de
+remplacement) : l'UI masque donc dans le menu les entrées « synchro auto »
+remplacées par une plus récente, pour garder une seule entrée par sous-titre
+d'origine (« FR · synchro auto (partiel N) » pendant le calcul, « FR · synchro
+auto » à la fin). Si un autre sous-titre a été choisi entre-temps, le résultat
+est ajouté sans être sélectionné.
 
 Garde-fou de l'analyse complète :
 - fichier de moins de `auto_full_max_bytes` (8 Go par défaut) : analyse complète ;
@@ -163,9 +168,17 @@ les temps viennent de l'index seul, sans lire un seul bloc
 
 Règles pour les serveurs distants (debrid) : une seule connexion persistante, au
 plus `index_max_requests_per_s` requêtes (4) et `index_max_bytes_per_s` octets (4
-Mo) par seconde, attente exponentielle sur erreur ou coupure (et `Retry-After`
-respecté), puis retour à ffmpeg si le serveur refuse (statut 403, Range ignoré,
-erreurs répétées). User-Agent `autosync-service/<version>`, aucune rotation de
+Mo) par seconde, pause sur 429, 500, 502, 503 et 504 (`Retry-After` respecté,
+sinon attente exponentielle depuis `index_backoff_s`), de même sur erreur ou
+coupure, puis retour à ffmpeg si le serveur refuse (statut 403, Range ignoré,
+erreurs répétées). Lecture bloc par bloc (index sans durées) : au plus
+`index_max_requests_per_job` requêtes par job (4000, index compris) ; au-delà, le
+calage progressif s'arrête avec ce qu'il a lu (problème « budget », sans passer
+à ffmpeg) et une analyse complète prend ffmpeg. Les blocs lus sont gardés dans
+le cache (`data/references/*.blocks.json`, par vidéo et piste) : une autre
+synchro sur la même vidéo ne redemande que les blocs manquants (épisode : 191
+requêtes au premier passage, 14 au second). Le rapport donne les requêtes faites
+(`indexRead.requests`, et `timeline.requests` en `auto`). User-Agent `autosync-service/<version>`, aucune rotation de
 connexions. Real-Debrid ne gère pas les requêtes multi-plages (il renvoie tout le
 fichier) : les plages partent une par une, et une réponse plus longue que demandé
 est coupée en fermant la connexion.
@@ -268,7 +281,8 @@ Réglages de lecture : `auto_full_max_bytes` (8 Go), `cut_search_max_bytes`
 `index_read` (lecture ciblée, oui), `index_max_requests_per_s` (4),
 `index_max_bytes_per_s` (4 Mo), `index_max_retries` (4), `index_backoff_s` (1),
 `assumed_throughput_bytes_per_s` (30 Mo/s, tant que rien n'est mesuré),
-`auto_full_max_targeted_s` (600), `index_timings_only` (oui).
+`auto_full_max_targeted_s` (600), `index_timings_only` (oui),
+`index_max_requests_per_job` (4000).
 
 Calage progressif : `progressive_window_s` (60), `progressive_spacing_s` (360),
 `first_max_shift_s` (600), `interim_horizon_s` (600),
@@ -331,7 +345,9 @@ puis un serveur HTTP local qui se comporte mal exprès (429, 403, Range ignoré,
 réponse trop longue) : nouvelle tentative, refus sans lire le corps, coupure de
 la connexion, plafond de débit, et retour à ffmpeg avec le même résultat ; enfin
 les temps lus dans l'index seul, identiques à ceux des blocs, et une synchro qui
-ne fait plus que les requêtes de l'index.
+ne fait plus que les requêtes de l'index ; en lecture bloc par bloc, une seconde
+synchro servie par le cache des blocs (aucune requête), et le budget de requêtes
+par job (arrêt sans erreur, sans dépasser).
 
 Repli audio (Windows uniquement, voix System.Speech). Le premier crée
 `test_audio.mkv` sans sous-titres, avec deux pistes audio : 0 rus par défaut (voix

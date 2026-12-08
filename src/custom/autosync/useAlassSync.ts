@@ -131,6 +131,11 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
     const abortRef = useRef<AbortController | null>(null);
     // Synced track id to the track it was made from, to re-sync from the original.
     const sources = useRef(new Map<string, Track>());
+    // Original track id to its latest synced track: older synced tracks of the
+    // same original are hidden from the menu (stremio-video cannot remove a
+    // track, and a track with an id it already has is ignored, not replaced).
+    const latest = useRef(new Map<string, string>());
+    const [latestVersion, setLatestVersion] = useState(0);
     const pendingSelection = useRef<string | null>(null);
     const menuPropsRef = useRef(menuProps);
     menuPropsRef.current = menuProps;
@@ -175,6 +180,8 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         abortRef.current?.abort();
         abortRef.current = null;
         sources.current.clear();
+        latest.current.clear();
+        setLatestVersion((version) => version + 1);
         pendingSelection.current = null;
         setState('idle');
         setStep(null);
@@ -237,6 +244,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 return typeof time === 'number' && Number.isFinite(time) ? { ms: Math.max(0, Math.round(time)), playing: paused === false } : undefined;
             };
             const position = playerPosition();
+            const clickedAt = Date.now();
             const started = await startSync(settings.serviceUrl, { video: target, subtitle: candidate, mode, options, audio, position }, controller.signal);
             setServiceUp(true);
             const toasts = toast as unknown as Toasts;
@@ -254,6 +262,8 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 };
                 sources.current.set(id, source);
                 video.addExtraSubtitlesTracks([track]);
+                latest.current.set(source.id, id);
+                setLatestVersion((version) => version + 1);
                 return id;
             };
 
@@ -343,7 +353,9 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                     showProgress(`${applied ? 'Calage en cours' : 'Étape'} : ${stepName}${eta}`, newStage);
                 }
                 if (current.status === 'running') followPlayer(current.jobId);
-                if (current.interim && current.interim.seq > interimSeq && !interimLoading) {
+                // A fast final result makes partial ones useless: wait interimDelayMs first.
+                if (current.interim && current.interim.seq > interimSeq && !interimLoading &&
+                    Date.now() - clickedAt >= settings.interimDelayMs) {
                     applyInterim(current.interim);
                 }
             };
@@ -426,7 +438,18 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         onModeChange,
     }), [displayState, incompatible, label, mode, onClick, onModeChange, settings.serviceUrl]);
 
-    return useMemo(() => ({ ...menuProps, alassSync }), [menuProps, alassSync]);
+    // One synced entry per original track in the menu: the latest (and the one
+    // shown, if the user picked an older one).
+    const extraSubtitlesTracks = useMemo(() => menuProps.extraSubtitlesTracks.filter((track) => {
+        const source = sources.current.get(track.id);
+        if (!source || track.id === menuProps.selectedExtraSubtitlesTrackId) return true;
+        const newest = latest.current.get(source.id);
+        return newest === undefined || newest === track.id;
+        // latestVersion: the maps above are refs, this recomputes when they change.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }), [menuProps.extraSubtitlesTracks, menuProps.selectedExtraSubtitlesTrackId, latestVersion]);
+
+    return useMemo(() => ({ ...menuProps, extraSubtitlesTracks, alassSync }), [menuProps, extraSubtitlesTracks, alassSync]);
 };
 
 export default useAlassSync;

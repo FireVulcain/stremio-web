@@ -220,15 +220,96 @@ def _index_read(settings: Settings, request: SyncRequest, indexed, start_ms: int
             request.index_state["timingReads"] = request.index_state.get("timingReads", 0) + 1
             return cues, media.ReadStats()
     before = (reader.counters.bytes, reader.counters.requests)
+    blocks = _BlockCache.open(request, entry)
     try:
-        cues = mkvindex.read_cues(reader, index, entry, start_ms, end_ms, settings.index_coalesce_bytes, on_read)
+        cues = []
+        for a, b in blocks.missing(start_ms, end_ms):
+            cues = mkvindex.read_cues(reader, index, entry, a, b, settings.index_coalesce_bytes, on_read)
+            blocks.add(a, b, cues)
+        cues = blocks.get(start_ms, end_ms)
     except (mkvindex.ReadRefused, OSError, ValueError) as error:
         request.index_state["disabled"] = f"{type(error).__name__}: {error}"
+        request.index_state["budget"] = isinstance(error, mkvindex.RequestBudget)
         log.info("targeted read refused, back to ffmpeg: %s", request.index_state["disabled"])
         return None
+    finally:
+        blocks.save()
     stats = media.ReadStats(reader.counters.bytes - before[0], reader.counters.requests - before[1])
     request.index_state.setdefault("indexReads", media.ReadStats()).add(stats)
+    request.index_state["blockReads"] = request.index_state.get("blockReads", 0) + 1
     return cues, stats
+
+
+class _BlockCache:
+    """Reference cues already read block by block, per video and track, kept in the
+    cache folder: a second sync on the same video (another subtitle, a seek, a
+    retry) does not ask the server again for the same blocks."""
+
+    def __init__(self, path: Path | None, ranges: list, cues: dict):
+        self.path, self.ranges, self.cues, self.changed = path, ranges, cues, False
+
+    @classmethod
+    def open(cls, request: SyncRequest, entry) -> "_BlockCache":
+        state = request.index_state.setdefault("blockCache", {})
+        if entry.number in state:
+            return state[entry.number]
+        cache = request.index_state.get("cache_dir")
+        path = None
+        if cache:
+            name = hashlib.sha256(f"{request.video.key}:{entry.number}".encode()).hexdigest()[:32]
+            path = cache / f"{name}.blocks.json"
+        ranges, cues = [], {}
+        if path and path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                ranges = [tuple(r) for r in data["ranges"]]
+                cues = {tuple(c): subs.Cue(*c) for c in data["cues"]}
+            except (OSError, ValueError, KeyError, TypeError):
+                ranges, cues = [], {}
+        state[entry.number] = cls(path, ranges, cues)
+        return state[entry.number]
+
+    def missing(self, start_ms: int | None, end_ms: int | None) -> list[tuple[int | None, int | None]]:
+        low, high = start_ms if start_ms is not None else 0, end_ms if end_ms is not None else 1 << 62
+        out, at = [], low
+        for a, b in sorted(self.ranges):
+            if b <= at or a >= high:
+                continue
+            if a > at:
+                out.append((at, a))
+            at = max(at, b)
+        if at < high:
+            out.append((at, high))
+        return [(a if a > 0 else start_ms, b if b < 1 << 62 else end_ms) for a, b in out]
+
+    def add(self, start_ms: int | None, end_ms: int | None, cues: list[subs.Cue]) -> None:
+        low, high = start_ms if start_ms is not None else 0, end_ms if end_ms is not None else 1 << 62
+        for cue in cues:
+            self.cues[(cue.start, cue.end, cue.text)] = cue
+        merged = []
+        for a, b in sorted(self.ranges + [(low, high)]):
+            if merged and a <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        self.ranges, self.changed = merged, True
+
+    def get(self, start_ms: int | None, end_ms: int | None) -> list[subs.Cue]:
+        # Copies: the caller moves them to player time in place.
+        return sorted((subs.Cue(c.start, c.end, c.text) for c in self.cues.values()
+                       if (start_ms is None or c.start >= start_ms) and (end_ms is None or c.start < end_ms)),
+                      key=lambda c: c.start)
+
+    def save(self) -> None:
+        if self.path is None or not self.changed:
+            return
+        try:
+            self.path.write_text(json.dumps({"ranges": self.ranges, "cues": [[c.start, c.end, c.text]
+                                                                            for c in self.cues.values()]}),
+                                 encoding="utf-8")
+            self.changed = False
+        except OSError as error:
+            log.info("block cache not saved: %s", error)
 
 
 def _timed_extract(settings: Settings, request: SyncRequest, *args) -> media.ReadStats:
@@ -257,10 +338,15 @@ def _full_read_decision(settings: Settings, request: SyncRequest, probe: media.P
         throughput = settings.assumed_throughput_bytes_per_s
         source = "supposé"
     request_s = reader.counters.request_s if reader.counters.request_s is not None else settings.assumed_request_s
-    requests = mkvindex.count_reads(index, entry, settings.index_coalesce_bytes)
+    timings_only = settings.index_timings_only and all(point[1] is not None for point in entry.points)
+    requests = 0 if timings_only else mkvindex.count_reads(index, entry, settings.index_coalesce_bytes)
     targeted_s = mkvindex.estimate(len(entry.points), requests, request_s, reader.capped, settings)
     complete_s = probe.size_bytes / throughput if probe.size_bytes else None
     method = "targeted" if complete_s is None or targeted_s < complete_s else "ffmpeg"
+    left = settings.index_max_requests_per_job - reader.counters.requests
+    over_budget = reader.capped and requests > left
+    if over_budget:
+        method = "ffmpeg"
     decision = {
         "method": method,
         "blocks": len(entry.points),
@@ -271,7 +357,10 @@ def _full_read_decision(settings: Settings, request: SyncRequest, probe: media.P
         "completeS": round(complete_s, 1) if complete_s else None,
         "throughputMBs": round(throughput / 1e6, 1),
         "throughputSource": source,
+        "timingsOnly": timings_only,
     }
+    if over_budget:
+        decision["reason"] = f"budget de requêtes : {requests} demandées, {max(0, left)} restantes"
     log.info("full read: %s", decision)
     return decision
 
@@ -416,13 +505,13 @@ def _reference(settings: Settings, request: SyncRequest, workdir: Path, referenc
         if track is not None:
             log.info("reference track: %s", track.describe())
             index_before = request.index_state.get("indexReads", media.ReadStats()).seeks
-            timings_before = request.index_state.get("timingReads", 0)
+            served_before = request.index_state.get("timingReads", 0) + request.index_state.get("blockReads", 0)
             reference, reads = _extract_reference(settings, request, probe, track, windows, workdir, progress, label)
             index_requests = request.index_state.get("indexReads", media.ReadStats()).seeks - index_before
-            timing_reads = request.index_state.get("timingReads", 0) - timings_before
+            served = request.index_state.get("timingReads", 0) + request.index_state.get("blockReads", 0) - served_before
             read = {
                 "cached": False,
-                "method": "index" if index_requests or timing_reads else "ffmpeg",
+                "method": "index" if index_requests or served else "ffmpeg",
                 "indexRequests": index_requests,
                 "probeBytes": probe.read.bytes,
                 "extractBytes": [stats.bytes for stats in reads],
@@ -854,6 +943,10 @@ def _progressive(settings: Settings, request: SyncRequest, candidate: list[subs.
             result = _index_read(settings, request, indexed, start_ms + probe.start_ms, end_ms + probe.start_ms)
             if result is not None:
                 return _to_player_time(result[0], probe.start_ms), result[1].bytes
+        if request.index_state.get("budget"):
+            # Request budget spent: the zones stand with what was read (issue "budget").
+            engine.budget_exhausted = True
+            return None
         reads[0] += 1
         where = folder / f"read_{reads[0]}"
         where.mkdir()

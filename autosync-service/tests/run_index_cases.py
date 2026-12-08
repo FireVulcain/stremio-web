@@ -28,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from autosync import media, mkvindex, subs  # noqa: E402
 from autosync.config import load_settings  # noqa: E402
+from autosync.progressive import Position  # noqa: E402
 from autosync.pipeline import SyncRequest, VideoSource, run_sync, summary  # noqa: E402
 
 TAGS = re.compile(r"</?font[^>]*>")
@@ -227,6 +228,31 @@ def main() -> int:
           report["correction"]["offsetMs"] == results["ok"]["correction"]["offsetMs"]
           and index_read["timingReads"] > 0 and index_read["requests"] < results["ok"]["indexRead"]["requests"]
           and report["stages"][0]["read"]["method"] == "index", f"{index_read}")
+    # 5. Block reads kept in the cache: a second sync on the same video asks nothing.
+    with tempfile.TemporaryDirectory() as tmp:
+        counts = []
+        for _ in range(2):
+            request = SyncRequest(video=VideoSource(url=url, key="index-blocks-cache"), subtitle=candidate,
+                                  mode="samples")
+            report, _ = run_sync(blocks, request, Path(tmp), Path(tmp) / "refs")
+            counts.append((report["indexRead"]["requests"], report["stages"][0]["read"].get("method"),
+                           report["correction"]["offsetMs"]))
+            # Forget the reference and the result, keep the index and the blocks.
+            for path in (Path(tmp) / "refs").glob("*"):
+                if not path.name.endswith((".blocks.json", ".mkvindex.json")):
+                    path.unlink()
+    check("block cache: second sync without requests", counts[0][0] > 0 and counts[1][0] == 0 and counts[1][1] == "index"
+          and counts[0][2] == counts[1][2], f"{counts}")
+
+    # 6. Request budget: the job stops reading blocks, no ffmpeg, a result anyway.
+    tight = dataclasses.replace(blocks, index_max_requests_per_job=12)
+    with tempfile.TemporaryDirectory() as tmp:
+        request = SyncRequest(video=VideoSource(url=url, key="index-budget"), subtitle=candidate, mode="auto",
+                              position=Position(600_000, playing=False))
+        report, _ = run_sync(tight, request, Path(tmp), Path(tmp) / "refs")
+    index_read = report["indexRead"]
+    check("request budget: at most the budget, stops there", index_read["requests"] <= 12
+          and "budget" in (index_read["disabled"] or ""), f"{index_read} | {summary(report)}")
     server.shutdown()
     print("all passed" if failures == 0 else f"{failures} failure(s)")
     return 1 if failures else 0

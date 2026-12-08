@@ -95,6 +95,9 @@ class Settings:
     index_max_requests_per_s: float = 4.0
     index_max_bytes_per_s: int = 4_000_000
     index_max_retries: int = 4
+    # Block reads (requests) per job on a remote file, index included. Past it the
+    # job stops reading blocks: zones with what was read, ffmpeg for a full read.
+    index_max_requests_per_job: int = 4000
     index_backoff_s: float = 1.0
     index_timeout_s: int = 20
     index_coalesce_bytes: int = 65_536

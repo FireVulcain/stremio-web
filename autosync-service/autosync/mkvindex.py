@@ -57,6 +57,10 @@ class ReadRefused(Exception):
     """The server refuses targeted reads (status, repeated errors): use ffmpeg."""
 
 
+class RequestBudget(ReadRefused):
+    """index_max_requests_per_job reached on a remote file."""
+
+
 class NotIndexed(Exception):
     """No usable Cues for this track (not Matroska, no Cues, track not indexed)."""
 
@@ -106,6 +110,8 @@ class RangeReader:
             time.sleep(wait)
 
     def read(self, start: int, length: int) -> bytes:
+        if self.capped and self.counters.requests >= self.settings.index_max_requests_per_job:
+            raise RequestBudget(f"request budget reached ({self.counters.requests} requests)")
         delay = self.settings.index_backoff_s
         for attempt in range(self.settings.index_max_retries + 1):
             self._throttle(length)
