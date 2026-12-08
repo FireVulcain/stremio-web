@@ -14,9 +14,44 @@ export const VIDEO_SCALE_LABELS: Record<VideoScale, string> = {
 // "cover" is mpv's `panscan=1.0`: the picture fills the screen, edges cropped.
 export const DEFAULT_VIDEO_SCALE: VideoScale = 'cover';
 
+// Audio track picked when a video loads (see audioSelect.ts).
+export const DEFAULT_AUDIO_BLACKLIST = ['rus', 'ukr'];
+export const DEFAULT_AUDIO_PREFERRED: string[] = [];
+// Titles that mark a Russian dub, for tracks without a trusted language.
+// Matched as whole words, any case. Cyrillic in a title already counts.
+export const DEFAULT_AUDIO_MARKERS = ['MVO', 'DVO', 'AVO', 'Rus', 'Russian', 'Дубляж', 'Многоголосый', 'Двухголосый', 'Одноголосый', 'Закадровый'];
+
 type StoredSettings = {
     videoScale?: VideoScale,
+    audioAuto?: boolean,
+    audioBlacklist?: string[],
+    audioPreferred?: string[],
+    audioMarkers?: string[],
 };
+
+export type PersoSettings = {
+    videoScale: VideoScale,
+    audioAuto: boolean,
+    audioBlacklist: string[],
+    audioPreferred: string[],
+    audioMarkers: string[],
+};
+
+const stringList = (value: unknown, fallback: string[]) => (
+    Array.isArray(value) && value.every((item) => typeof item === 'string') ? value : fallback
+);
+
+// "rus, ukr ; jpn" -> ["rus", "ukr", "jpn"]: what the settings fields accept.
+export const parseList = (text: string) => {
+    const list: string[] = [];
+    for (const item of text.split(/[,;\n]/)) {
+        const value = item.trim();
+        if (value.length > 0 && !list.includes(value)) list.push(value);
+    }
+    return list;
+};
+
+export const formatList = (list: string[]) => list.join(', ');
 
 const STORAGE_KEY = 'autosyncPerso';
 
@@ -39,19 +74,27 @@ const read = (storage: SettingsStorage | null): StoredSettings => {
     }
 };
 
-export const loadSettings = (storage: SettingsStorage | null = localStore()) => {
+export const loadSettings = (storage: SettingsStorage | null = localStore()): PersoSettings => {
     const stored = read(storage);
     return {
         videoScale: stored.videoScale && VIDEO_SCALES.includes(stored.videoScale) ? stored.videoScale : DEFAULT_VIDEO_SCALE,
+        audioAuto: typeof stored.audioAuto === 'boolean' ? stored.audioAuto : true,
+        audioBlacklist: stringList(stored.audioBlacklist, DEFAULT_AUDIO_BLACKLIST),
+        audioPreferred: stringList(stored.audioPreferred, DEFAULT_AUDIO_PREFERRED),
+        audioMarkers: stringList(stored.audioMarkers, DEFAULT_AUDIO_MARKERS),
     };
 };
 
-export const saveVideoScale = (videoScale: VideoScale, storage: SettingsStorage | null = localStore()) => {
+export const saveSettings = (changes: Partial<PersoSettings>, storage: SettingsStorage | null = localStore()) => {
     try {
-        storage?.setItem(STORAGE_KEY, JSON.stringify({ ...read(storage), videoScale }));
+        storage?.setItem(STORAGE_KEY, JSON.stringify({ ...read(storage), ...changes }));
     } catch {
-        // Storage can be unavailable; streams then keep the default zoom.
+        // Storage can be unavailable; the defaults then apply.
     }
+};
+
+export const saveVideoScale = (videoScale: VideoScale, storage: SettingsStorage | null = localStore()) => {
+    saveSettings({ videoScale }, storage);
 };
 
 // The zoom of a stream that has none of its own (the player's V button stores

@@ -1,4 +1,4 @@
-// Fork addition: tests of src/custom/perso/speed.ts and settings.ts. See CUSTOM.md.
+// Fork addition: tests of src/custom/perso/speed.ts, settings.ts and audioSelect.ts. See CUSTOM.md.
 //
 // The modules are TypeScript: they are transpiled here with the project's own
 // `typescript`, so jest needs no extra transform.
@@ -12,7 +12,7 @@ const SOURCE_DIR = path.join(__dirname, '..', 'src', 'custom', 'perso');
 const loadTs = (file) => {
     const module = { exports: {} };
     const { outputText } = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
-        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2019 },
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2019, esModuleInterop: true },
     });
     new Function('exports', 'require', 'module', outputText)(module.exports, require, module);
     return module.exports;
@@ -20,6 +20,7 @@ const loadTs = (file) => {
 
 const speed = loadTs(path.join(SOURCE_DIR, 'speed.ts'));
 const settings = loadTs(path.join(SOURCE_DIR, 'settings.ts'));
+const audio = loadTs(path.join(SOURCE_DIR, 'audioSelect.ts'));
 
 const memoryStorage = (initial = {}) => {
     const values = { ...initial };
@@ -120,5 +121,134 @@ describe('perso settings', () => {
     it('falls back to cover on an unknown or broken value', () => {
         expect(settings.loadSettings(memoryStorage({ autosyncPerso: JSON.stringify({ videoScale: 'zoom' }) })).videoScale).toBe('cover');
         expect(settings.loadSettings(memoryStorage({ autosyncPerso: '{not json' })).videoScale).toBe('cover');
+    });
+});
+
+describe('perso audio settings', () => {
+    it('blacklists rus and ukr by default, with no preference', () => {
+        const loaded = settings.loadSettings(memoryStorage());
+        expect(loaded.audioAuto).toBe(true);
+        expect(loaded.audioBlacklist).toEqual(['rus', 'ukr']);
+        expect(loaded.audioPreferred).toEqual([]);
+        expect(loaded.audioMarkers).toContain('MVO');
+    });
+
+    it('keeps saved lists and the zoom together', () => {
+        const storage = memoryStorage();
+        settings.saveVideoScale('fill', storage);
+        settings.saveSettings({ audioPreferred: ['fre', 'eng'], audioAuto: false }, storage);
+        const loaded = settings.loadSettings(storage);
+        expect(loaded.videoScale).toBe('fill');
+        expect(loaded.audioPreferred).toEqual(['fre', 'eng']);
+        expect(loaded.audioAuto).toBe(false);
+    });
+
+    it('parses a typed list', () => {
+        expect(settings.parseList(' rus, ukr ;jpn,, rus ')).toEqual(['rus', 'ukr', 'jpn']);
+        expect(settings.formatList(['rus', 'ukr'])).toBe('rus, ukr');
+    });
+});
+
+describe('normalizeLanguage', () => {
+    it('reads codes, names and tags alike', () => {
+        expect(audio.normalizeLanguage('ru')).toBe('rus');
+        expect(audio.normalizeLanguage('RUS')).toBe('rus');
+        expect(audio.normalizeLanguage('Russian')).toBe('rus');
+        expect(audio.normalizeLanguage('ru-RU')).toBe('rus');
+        expect(audio.normalizeLanguage('fre')).toBe(audio.normalizeLanguage('fra'));
+        expect(audio.normalizeLanguage('fr')).toBe(audio.normalizeLanguage('fre'));
+    });
+
+    it('trusts no code that is not a language', () => {
+        expect(audio.normalizeLanguage('und')).toBeNull();
+        expect(audio.normalizeLanguage('mul')).toBeNull();
+        expect(audio.normalizeLanguage('qaa')).toBeNull();
+        expect(audio.normalizeLanguage('ac3')).toBeNull();
+        expect(audio.normalizeLanguage('')).toBeNull();
+        expect(audio.normalizeLanguage(undefined)).toBeNull();
+    });
+});
+
+const RULES = {
+    blacklist: ['rus', 'ukr'],
+    preferred: [],
+    markers: ['MVO', 'DVO', 'AVO', 'Rus', 'Russian', 'Дубляж', 'Многоголосый'],
+    stremioLanguages: [],
+};
+
+const track = (id, lang, title, type = 'audio') => ({ id, type, ...(lang !== null ? { lang } : {}), ...(title !== null ? { title } : {}) });
+
+describe('chooseAudioTrack', () => {
+    it('skips a Russian track labelled "und" with a Cyrillic title', () => {
+        const choice = audio.chooseAudioTrack([track(1, 'und', 'Многоголосый закадровый'), track(2, 'jpn', 'Japanese')], RULES);
+        expect(choice.trackId).toBe('EMBEDDED_2');
+        expect(choice.reason).toBe('first-allowed');
+        expect(choice.tracks[0]).toMatchObject({ language: null, assumed: 'rus', blacklisted: true });
+    });
+
+    it('skips a track without language whose title has a dubbing marker', () => {
+        const choice = audio.chooseAudioTrack([track(1, null, 'Rus MVO'), track(2, 'eng', 'English')], RULES);
+        expect(choice.trackId).toBe('EMBEDDED_2');
+        expect(choice.tracks[0].assumed).toBe('rus');
+    });
+
+    it('takes Ukrainian letters as Ukrainian', () => {
+        const choice = audio.chooseAudioTrack([track(1, 'und', 'Українська, багатоголосий'), track(2, 'eng', null)], RULES);
+        expect(choice.tracks[0].assumed).toBe('ukr');
+        expect(choice.trackId).toBe('EMBEDDED_2');
+    });
+
+    it('matches markers as whole words only, with the configured list', () => {
+        expect(audio.hasMarker('MVOX remux', RULES.markers)).toBe(false);
+        expect(audio.hasMarker('Brush strokes', RULES.markers)).toBe(false);
+        expect(audio.hasMarker('[DVO] Kubik', RULES.markers)).toBe(true);
+        const choice = audio.chooseAudioTrack([track(1, 'und', 'LostFilm'), track(2, 'eng', null)], { ...RULES, markers: ['LostFilm'] });
+        expect(choice.trackId).toBe('EMBEDDED_2');
+    });
+
+    it('trusts a real language even with a Cyrillic title', () => {
+        const choice = audio.chooseAudioTrack([track(1, 'eng', 'Английский'), track(2, 'jpn', null)], RULES);
+        expect(choice.trackId).toBe('EMBEDDED_1');
+        expect(choice.tracks[0].assumed).toBeNull();
+    });
+
+    it('takes the first preferred language present, in list order', () => {
+        const tracks = [track(1, 'jpn', null), track(2, 'eng', null), track(3, 'fre', null)];
+        const choice = audio.chooseAudioTrack(tracks, { ...RULES, preferred: ['fr', 'eng'] });
+        expect(choice.trackId).toBe('EMBEDDED_3');
+        expect(choice.reason).toBe('preferred');
+        expect(choice.language).toBe(audio.normalizeLanguage('fre'));
+    });
+
+    it('falls back to Stremio\'s audio languages, after the preferred ones', () => {
+        const tracks = [track(1, 'jpn', null), track(2, 'eng', null), track(3, 'ger', null)];
+        expect(audio.chooseAudioTrack(tracks, { ...RULES, stremioLanguages: ['eng', null] })).toMatchObject({ trackId: 'EMBEDDED_2', reason: 'stremio-language' });
+        expect(audio.chooseAudioTrack(tracks, { ...RULES, preferred: ['deu'], stremioLanguages: ['eng'] })).toMatchObject({ trackId: 'EMBEDDED_3', reason: 'preferred' });
+    });
+
+    it('never follows a blacklisted language, even Stremio\'s', () => {
+        const tracks = [track(1, 'rus', null), track(2, 'jpn', null)];
+        const choice = audio.chooseAudioTrack(tracks, { ...RULES, preferred: ['rus'], stremioLanguages: ['rus'] });
+        expect(choice).toMatchObject({ trackId: 'EMBEDDED_2', reason: 'first-allowed' });
+    });
+
+    it('leaves the choice to Stremio when every track is blacklisted', () => {
+        const choice = audio.chooseAudioTrack([track(1, 'rus', null), track(2, 'und', 'Дубляж')], RULES);
+        expect(choice).toMatchObject({ trackId: null, reason: 'all-blacklisted' });
+    });
+
+    it('does nothing without audio tracks', () => {
+        const choice = audio.chooseAudioTrack([track(1, null, null, 'video'), track(2, 'eng', null, 'sub')], RULES);
+        expect(choice).toMatchObject({ trackId: null, reason: 'no-tracks' });
+    });
+
+    it('keeps an unknown track without hints as allowed', () => {
+        const choice = audio.chooseAudioTrack([track(1, 'und', 'Original'), track(2, 'rus', null)], RULES);
+        expect(choice.trackId).toBe('EMBEDDED_1');
+    });
+
+    it('sums up the tracks seen for the log', () => {
+        const choice = audio.chooseAudioTrack([track(1, 'jpn', 'Japanese'), track(2, 'und', 'Многоголосый закадровый перевод')], RULES);
+        expect(audio.summarizeTracks(choice.tracks)).toBe('1:jpn Japanese | 2:rus? Многоголосый закадровый… [x]');
     });
 });
