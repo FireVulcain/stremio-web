@@ -35,6 +35,18 @@ En modes `samples` et `window`, la référence ne couvre que les fenêtres, mais
 candidat est complet : alass trouve un seul décalage et un seul ratio pour tout le
 fichier et les applique directement.
 
+Le mode `window` ne voit que le début : une coupure plus loin dans le film passe
+inaperçue, et le toast le rappelle.
+
+Ratios reconnus : toutes les paires parmi 23,976, 24, 25, 29,97 et 30 i/s. 24/23,976
+et 30/29,97 donnent le même ratio (1001/1000) et sont affichés ensemble. Ce ratio
+ne décale que de 3 ms entre deux répliques, mais d'environ 7 s en fin de film : le
+ratio retenu est celui qui minimise la dérive totale du décalage sur tout le fichier.
+
+Le rapport de chaque synchro contient `read` : octets lus dans la vidéo par ffprobe
+(`probeBytes`) et par chaque extraction (`extractBytes`), d'après les statistiques
+de libavformat.
+
 ## Installation et lancement (Windows)
 
 ```powershell
@@ -124,7 +136,31 @@ Depuis `autosync-service` :
 ```
 
 Le premier crée un MKV synthétique de 40 min (pistes anglais forcé, allemand ASS,
-anglais) et trois candidats : décalage constant, timing 25 fps, et une coupure. Le
-second lance chaque cas dans chaque mode et compare au résultat attendu.
+anglais) et six candidats : décalage constant, timings 25/23,976, 24/23,976,
+30/29,97 et 25/24, et une coupure. Le second lance chaque cas dans chaque mode et
+compare au résultat attendu.
+
+```powershell
+.venv\Scripts\python -m unittest tests.test_align
+```
+
+Tests unitaires de la mesure du ratio et du décalage (toutes les paires de framerates,
+1001/1000 avec et sans coupure).
+
+### Test sur un vrai film
+
+Avec une release MULTI qui a une piste FR complète (non forcée) et une piste EN :
+
+1. Lancer la coquille avec le port de débogage (machine de test uniquement) et
+   lire le film.
+2. `node tests\current_stream.mjs` affiche l'URL du flux en cours.
+3. `.venv\Scripts\python tests\real_film.py URL --name titre`
+
+La piste FR sert de vérité terrain. Le script en tire des copies dégradées
+(décalage, 25/23,976, 24/23,976, coupure), les synchronise dans chaque mode avec la
+FR exclue du choix de la référence, et écrit dans `data
+eal-tests	itre\` un
+rapport : erreur résiduelle par réplique (médiane, P90, max) et volume lu par mode
+(probe, ouverture et seek, lecture).
 `tests\serve_media.py` sert un dossier en HTTP avec support des Range, pour tester
 comme un flux distant.

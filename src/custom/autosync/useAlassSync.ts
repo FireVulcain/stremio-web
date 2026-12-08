@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { languages, useToast } from 'stremio/common';
-import { candidateFromTrack, checkHealth, ServiceError, startSync, waitForJob } from './client';
+import { candidateFromTrack, checkHealth, fetchResult, ServiceError, startSync, waitForJob } from './client';
 import type { Job } from './client';
 import { resolveVideo } from './resolveVideo';
 import type { StreamLike, StatisticsSelection } from './resolveVideo';
@@ -158,9 +158,13 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
 
             const key = /\/result\/([0-9a-f]+)\.srt$/.exec(job.result.srtUrl)?.[1] ?? job.jobId;
             const id = `${TRACK_PREFIX}${key}`;
+            const buffer = await fetchResult(job.result.srtUrl, controller.signal);
+            if (controller.signal.aborted) return;
             const track: Track = {
                 id,
-                url: job.result.srtUrl,
+                url: null,
+                buffer,
+                filename: `${key}.srt`,
                 lang: source.lang,
                 label: `${shortLanguage(source.lang)} · synchro auto`,
                 origin: ORIGIN,

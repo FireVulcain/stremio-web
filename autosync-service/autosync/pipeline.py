@@ -42,6 +42,8 @@ class SyncRequest:
     sample_minutes: float | None = None
     sample_positions: list[float] | None = None
     window_minutes: float | None = None
+    # Languages never used as reference (tests: keep the ground truth track out).
+    exclude_reference_languages: list[str] | None = None
     params: dict = field(default_factory=dict)
 
     def resolved(self, settings: Settings) -> "SyncRequest":
@@ -58,6 +60,8 @@ class SyncRequest:
             parts.update(minutes=self.sample_minutes, positions=self.sample_positions)
         elif self.mode == "window":
             parts.update(minutes=self.window_minutes)
+        if self.exclude_reference_languages:
+            parts.update(exclude=sorted(self.exclude_reference_languages))
         return _hash(json.dumps(parts, sort_keys=True).encode())
 
     def result_key(self) -> str:
@@ -121,26 +125,28 @@ def _to_player_time(cues: list[subs.Cue], start_time_ms: int) -> list[subs.Cue]:
 
 def _extract_reference(settings: Settings, request: SyncRequest, probe: media.ProbeResult,
                        track: media.SubtitleTrack, windows: list[tuple[int, int]] | None,
-                       workdir: Path, progress: Progress) -> list[subs.Cue]:
+                       workdir: Path, progress: Progress) -> tuple[list[subs.Cue], list[media.ReadStats]]:
+    """Return the reference cues in player time and what each extraction read."""
     video = request.video
     if windows is None:
         progress("Extraction de la piste de référence complète")
         output = workdir / "reference_full.srt"
-        media.extract_subtitle_window(settings, video.url, track, output, None, None,
-                                      probe.start_ms, video.allow_file)
-        return _to_player_time(subs.load_srt(output), probe.start_ms)
+        stats = media.extract_subtitle_window(settings, video.url, track, output, None, None,
+                                              probe.start_ms, video.allow_file)
+        return _to_player_time(subs.load_srt(output), probe.start_ms), [stats]
 
     cues: list[subs.Cue] = []
+    reads: list[media.ReadStats] = []
     for number, (start_ms, duration_ms) in enumerate(windows, start=1):
         progress(f"Extraction de la référence, fenêtre {number}/{len(windows)}")
         output = workdir / f"reference_{number}.srt"
-        media.extract_subtitle_window(settings, video.url, track, output, start_ms, duration_ms,
-                                      probe.start_ms, video.allow_file)
+        reads.append(media.extract_subtitle_window(settings, video.url, track, output, start_ms, duration_ms,
+                                                   probe.start_ms, video.allow_file))
         window_cues = _to_player_time(subs.load_srt(output), probe.start_ms)
         kept = subs.cues_in_range(window_cues, start_ms, start_ms + duration_ms)
         log.info("window %d: %d reference cues", number, len(kept))
         cues.extend(kept)
-    return cues
+    return cues, reads
 
 
 def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_cache: Path,
@@ -168,6 +174,7 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
         meta = json.loads(ref_meta.read_text(encoding="utf-8"))
         reference = subs.load_srt(ref_srt)
         timings["reference"] = 0.0
+        read = {"cached": True, "bytes": 0}
     else:
         t = time.monotonic()
         progress("Analyse de la vidéo")
@@ -175,13 +182,13 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
         log.info("probe: duration %s ms, %d subtitle tracks, audio %s",
                  probe.duration_ms, len(probe.subtitles), probe.has_audio)
         windows = _plan_windows(request.mode, probe.duration_ms, request)
-        track = media.choose_reference_track(probe.subtitles)
+        track = media.choose_reference_track(probe.subtitles, request.exclude_reference_languages)
         timed("probe", t)
 
         t = time.monotonic()
         if track is not None:
             log.info("reference track: %s", track.describe())
-            reference = _extract_reference(settings, request, probe, track, windows, workdir, progress)
+            reference, reads = _extract_reference(settings, request, probe, track, windows, workdir, progress)
             method = "subtitles"
             source = track.describe()
         else:
@@ -189,6 +196,15 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
             log.info("no text subtitle track (image tracks: %s)", image_tracks)
             raise SyncError("Aucune piste de sous-titres texte dans la vidéo (fallback audio : étape 4).")
         timed("reference", t)
+        read = {
+            "cached": False,
+            "probeBytes": probe.read.bytes,
+            "extractBytes": [stats.bytes for stats in reads],
+            "seeks": probe.read.seeks + sum(stats.seeks for stats in reads),
+            "bytes": probe.read.bytes + sum(stats.bytes for stats in reads),
+        }
+        log.info("read from the video: %.1f MiB (probe %.2f MiB, extraction %s MiB)", read["bytes"] / 1048576,
+                 probe.read.bytes / 1048576, ", ".join(f"{b / 1048576:.1f}" for b in read["extractBytes"]))
         if len(reference) < MIN_CUES:
             raise SyncError("La piste de référence contient trop peu de répliques dans les fenêtres analysées.")
         meta = {
@@ -196,6 +212,7 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
             "source": source,
             "windows": windows,
             "durationMs": probe.duration_ms,
+            "read": read,
         }
         subs.save_srt(reference, ref_srt)
         ref_meta.write_text(json.dumps(meta), encoding="utf-8")
@@ -248,6 +265,7 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
         "warnings": warnings,
         "cues": len(corrected),
         "timings": timings,
+        "read": read,
         "elapsedS": round(time.monotonic() - started, 2),
     }
     log.info("result: %s", json.dumps({k: report[k] for k in ("mode", "method", "correction", "warnings")}, ensure_ascii=False))
@@ -268,4 +286,6 @@ def summary(report: dict) -> str:
     if correction["splits"]:
         offsets = ", ".join(f"{s['offset_ms'] / 1000:+.1f} s".replace(".", ",") for s in correction["segments"][:4])
         parts.append(f"{correction['splits']} coupure(s) ({offsets})")
+    if report["mode"] == "window":
+        parts.append("coupures non détectables dans ce mode (début seul)")
     return " · ".join(parts)

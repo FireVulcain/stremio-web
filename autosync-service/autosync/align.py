@@ -26,13 +26,19 @@ def run_alass(settings: Settings, reference: Path, candidate: Path, output: Path
 
 
 def ratio_label(ratio: float) -> str | None:
+    """Name the framerate pair behind a ratio, e.g. "25/23,976".
+
+    Several pairs can share one ratio: 24/23,976 and 30/29,97 are both 1001/1000.
+    All of them are listed, since the subtitle file alone cannot tell them apart.
+    """
     if abs(ratio - 1) < RATIO_TOLERANCE:
         return None
-    for fps_ref, label_ref in FPS:
-        for fps_inc, label_inc in FPS:
-            if fps_ref != fps_inc and abs(ratio - fps_ref / fps_inc) < RATIO_TOLERANCE:
-                return f"{label_ref}/{label_inc}"
-    return None
+    labels = [f"{label_ref}/{label_inc}"
+              for fps_ref, label_ref in FPS for fps_inc, label_inc in FPS
+              if fps_ref != fps_inc and abs(ratio - fps_ref / fps_inc) < RATIO_TOLERANCE]
+    if not labels:
+        return None
+    return labels[0] + "".join(f" ou {label}" for label in labels[1:])
 
 
 @dataclass
@@ -73,8 +79,18 @@ def _theil_sen(xs: list[int], ys: list[int]) -> tuple[float, float]:
     return slope, intercept
 
 
-CANDIDATE_RATIOS = [1.0] + [a / b for a, _ in FPS for b, _ in FPS if a != b]
-STEADY_MS = 30
+CANDIDATE_RATIOS = sorted({1.0} | {a / b for a, _ in FPS for b, _ in FPS if a != b})
+# A step in the offset larger than this is a cut, not drift: it counts the same
+# for every candidate ratio, so it is capped and does not drown the drift.
+STEP_CAP_MS = 300
+# Below this many milliseconds of difference in total drift, two ratios tie and
+# the one closer to 1 wins (no framerate change is the common case).
+TIE_MS = 200
+
+
+def _drift(pairs: list[tuple[int, int]], ratio: float) -> float:
+    offsets = [y - ratio * x for x, y in pairs]
+    return sum(min(abs(b - a), STEP_CAP_MS) for a, b in zip(offsets, offsets[1:]))
 
 
 def measure(before: list[Cue], after: list[Cue]) -> Correction:
@@ -83,18 +99,23 @@ def measure(before: list[Cue], after: list[Cue]) -> Correction:
     alass applies one framerate ratio to the whole file, then a constant offset
     per segment. So we pick the ratio (from the known framerate pairs) that makes
     offsets piecewise constant, then cut segments where the offset jumps.
+
+    The criterion is the total variation of the offset along the file. A wrong
+    ratio leaves a drift that adds up over the whole film, even when it is tiny
+    between two cues: 1001/1000 is 3 ms over 3 s, but 7 s over two hours.
     """
     pairs = [(b.start, a.start) for b, a in zip(before, after) if a.start > 0 or b.start == 0]
     if len(pairs) < 2:
         return Correction(1.0, 0, None, [])
-    best_steady, ratio = -1, 1.0
-    for candidate in CANDIDATE_RATIOS:
-        offsets = [y - candidate * x for x, y in pairs]
-        steady = sum(1 for a, b in zip(offsets, offsets[1:]) if abs(a - b) < STEADY_MS)
-        if steady > best_steady:
-            best_steady, ratio = steady, candidate
-    if best_steady < 0.6 * (len(pairs) - 1):
-        ratio, _ = _theil_sen([p[0] for p in pairs], [p[1] for p in pairs])
+    scores = sorted((_drift(pairs, candidate), abs(candidate - 1), candidate) for candidate in CANDIDATE_RATIOS)
+    best_score = scores[0][0]
+    ratio = min((entry for entry in scores if entry[0] <= best_score + TIE_MS), key=lambda entry: entry[1])[2]
+    span = pairs[-1][0] - pairs[0][0]
+    # Nothing in the list fits (residual drift above 1 ms per minute): fall back to a robust fit.
+    if span > 0 and best_score > STEP_CAP_MS * 4 + span / 60_000:
+        fitted, _ = _theil_sen([p[0] for p in pairs], [p[1] for p in pairs])
+        if _drift(pairs, fitted) + TIE_MS < best_score:
+            ratio = fitted
 
     segments: list[Segment] = []
     current: list[tuple[int, float]] = []

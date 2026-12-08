@@ -35,6 +35,8 @@ class Settings:
     allowed_origins: list[str] = field(default_factory=lambda: [
         "https://firevulcain.github.io",
         "https://localhost:8080",
+        # UI served locally for the desktop shell (see CUSTOM.md).
+        "http://local.strem.io",
     ])
     # Streaming servers whose host is always accepted for the video URL.
     streaming_servers: list[str] = field(default_factory=lambda: [

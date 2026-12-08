@@ -123,6 +123,31 @@ export const waitForJob = async (base: string, job: Job, onStep: (step: string) 
     return current;
 };
 
+// The page reads the result itself (with its Origin) and hands the bytes to the
+// player. Given a URL instead, the player would first ask the streaming server
+// to convert it server-side, a request without Origin that the service refuses.
+export const fetchResult = async (srtUrl: string, signal?: AbortSignal): Promise<ArrayBuffer> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort);
+    try {
+        const response = await fetch(srtUrl, { mode: 'cors', credentials: 'omit', signal: controller.signal });
+        if (!response.ok) {
+            throw new ServiceError(`Lecture du résultat impossible (erreur ${response.status}).`);
+        }
+        return await response.arrayBuffer();
+    } catch (error) {
+        if (error instanceof ServiceError || signal?.aborted) {
+            throw error;
+        }
+        throw new ServiceError('Service de synchro injoignable. Est-il lancé ?');
+    } finally {
+        clearTimeout(timeout);
+        signal?.removeEventListener('abort', abort);
+    }
+};
+
 const toBase64 = (buffer: ArrayBuffer) => {
     const bytes = new Uint8Array(buffer);
     let binary = '';

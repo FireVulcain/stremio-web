@@ -27,6 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sample-minutes", type=float)
     parser.add_argument("--sample-positions", help="ex. 0.05,0.48,0.85")
     parser.add_argument("--window-minutes", type=float)
+    parser.add_argument("--exclude-ref-lang", help="langues à ne jamais prendre comme référence, ex. fre (tests)")
     parser.add_argument("--no-cache", action="store_true", help="ignore le cache de référence")
     parser.add_argument("--json", action="store_true", help="affiche le rapport complet en JSON")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -61,6 +62,7 @@ def main(argv: list[str] | None = None) -> int:
         sample_minutes=args.sample_minutes,
         sample_positions=[float(p) for p in args.sample_positions.split(",")] if args.sample_positions else None,
         window_minutes=args.window_minutes,
+        exclude_reference_languages=args.exclude_ref_lang.split(",") if args.exclude_ref_lang else None,
     )
     output = args.output or args.subtitle.with_suffix(".sync.srt")
     reference_cache = settings.data_path / "references"

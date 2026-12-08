@@ -6,6 +6,11 @@ reference). Candidates are derived from the English track with:
   offset.srt     constant offset of +3.2 s
   framerate.srt  timed for a 25 fps release (ratio 23.976/25) plus +1.5 s
   cut.srt        +2 s, then +8 s after 22 min (a scene missing in the video)
+  fps24.srt      timed for a 24 fps release (ratio 1001/1000), +0.8 s
+  fps2997.srt    timed for a 30 fps release on 29.97 (same 1001/1000 ratio), -0.6 s
+  fps2524.srt    timed for a 25 fps release on 24 fps (ratio 25/24), +1.2 s
+A 1001/1000 ratio is almost invisible in one window but drifts by about 7 s
+over a two-hour film: the samples mode must still catch it.
 
 python tests/make_test_media.py [OUTPUT_DIR] [--minutes 40]
 """
@@ -96,6 +101,12 @@ def main() -> None:
         "framerate": (lambda t: t * (24000 / 1001) / 25 + 1500, {"offsetMs": round(-1500 * 25 / (24000 / 1001)), "ratio": 25 / (24000 / 1001)}),
         "cut": (lambda t: t + 2000 + (6000 if t > cut_at else 0), {"offsetMs": -2000, "ratio": 1.0, "splitAtMs": cut_at}),
     }
+    # Appended after the original cases so their files stay byte-identical.
+    for name, slope, shift in (("fps24", (24000 / 1001) / 24, 800),
+                               ("fps2997", (30000 / 1001) / 30, -600),
+                               ("fps2524", 24 / 25, 1200)):
+        candidates[name] = (lambda t, slope=slope, shift=shift: t * slope + shift,
+                            {"offsetMs": round(-shift / slope), "ratio": 1 / slope})
     expected = {}
     for name, (transform, truth) in candidates.items():
         save_srt(derive(reference, transform, rng), out / f"{name}.srt")

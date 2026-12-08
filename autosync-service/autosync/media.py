@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -22,6 +23,45 @@ NETWORK_PROTOCOLS = "http,https,tcp,tls,crypto"
 TEXT_SUBTITLE_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text"}
 IMAGE_SUBTITLE_CODECS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"}
 ENGLISH = {"eng", "en", "english"}
+# Codes that name the same language in container tags (ISO 639-1, 639-2/B and /T).
+LANGUAGE_GROUPS = [
+    {"fr", "fre", "fra", "french"},
+    {"en", "eng", "english"},
+    {"es", "spa", "spanish"},
+    {"de", "ger", "deu", "german"},
+    {"it", "ita", "italian"},
+    {"pt", "por", "portuguese"},
+]
+# Printed by libavformat at verbose level when an input is closed.
+_AVIO_STATS = re.compile(rb"Statistics: (\d+) bytes read, (\d+) seeks")
+
+
+def expand_languages(codes) -> set[str]:
+    wanted = {code.strip().lower() for code in codes or [] if code.strip()}
+    for group in LANGUAGE_GROUPS:
+        if wanted & group:
+            wanted |= group
+    return wanted
+
+
+@dataclass
+class ReadStats:
+    """Bytes actually read from the input by ffmpeg/ffprobe (AVIO statistics)."""
+    bytes: int = 0
+    seeks: int = 0
+
+    def add(self, other: "ReadStats") -> "ReadStats":
+        self.bytes += other.bytes
+        self.seeks += other.seeks
+        return self
+
+
+def read_stats(result: subprocess.CompletedProcess) -> ReadStats:
+    stats = ReadStats()
+    for match in _AVIO_STATS.finditer(result.stderr or b""):
+        stats.bytes += int(match.group(1))
+        stats.seeks += int(match.group(2))
+    return stats
 
 
 class MediaError(RuntimeError):
@@ -58,6 +98,7 @@ class ProbeResult:
     start_ms: int
     subtitles: list[SubtitleTrack]
     has_audio: bool
+    read: ReadStats
 
 
 def _input_args(source: str, allow_file: bool) -> list[str]:
@@ -89,16 +130,18 @@ def run(args: list[str], timeout: int, what: str) -> subprocess.CompletedProcess
         raise MediaError(f"{what}: timeout after {timeout} s") from error
     elapsed = time.monotonic() - started
     if result.returncode != 0:
-        tail = result.stderr.decode("utf-8", errors="replace").strip().splitlines()[-3:]
+        lines = result.stderr.decode("utf-8", errors="replace").strip().splitlines()
+        tail = [line for line in lines if "Statistics:" not in line][-3:]
         raise MediaError(f"{what}: exit code {result.returncode}: {' | '.join(tail)}")
     log.info("%s done in %.1f s", what, elapsed)
     return result
 
 
 def probe(settings: Settings, source: str, allow_file: bool = False) -> ProbeResult:
-    args = [settings.ffprobe, "-v", "error", *_input_args(source, allow_file),
+    args = [settings.ffprobe, "-v", "verbose", *_input_args(source, allow_file),
             "-show_streams", "-show_format", "-of", "json", source]
-    data = json.loads(run(args, settings.timeout_probe_s, "ffprobe").stdout or b"{}")
+    result = run(args, settings.timeout_probe_s, "ffprobe")
+    data = json.loads(result.stdout or b"{}")
     duration = data.get("format", {}).get("duration")
     start_time = data.get("format", {}).get("start_time")
     subtitles: list[SubtitleTrack] = []
@@ -127,12 +170,18 @@ def probe(settings: Settings, source: str, allow_file: bool = False) -> ProbeRes
         start_ms=int(round(float(start_time) * 1000)) if start_time else 0,
         subtitles=subtitles,
         has_audio=has_audio,
+        read=read_stats(result),
     )
 
 
-def choose_reference_track(tracks: list[SubtitleTrack]) -> SubtitleTrack | None:
-    """English first, regular before SDH, forced tracks last; text tracks only."""
-    text_tracks = [track for track in tracks if track.is_text]
+def choose_reference_track(tracks: list[SubtitleTrack], exclude_languages=None) -> SubtitleTrack | None:
+    """English first, regular before SDH, forced tracks last; text tracks only.
+
+    exclude_languages drops tracks in those languages (tests use it to keep the
+    ground truth track out of the reference choice).
+    """
+    excluded = expand_languages(exclude_languages)
+    text_tracks = [track for track in tracks if track.is_text and track.language not in excluded]
     if not text_tracks:
         return None
 
@@ -149,7 +198,7 @@ def choose_reference_track(tracks: list[SubtitleTrack]) -> SubtitleTrack | None:
 
 def extract_subtitle_window(settings: Settings, source: str, track: SubtitleTrack, output: Path,
                             start_ms: int | None, duration_ms: int | None, start_time_ms: int = 0,
-                            allow_file: bool = False) -> None:
+                            allow_file: bool = False) -> ReadStats:
     """Extract one subtitle track to SRT, in absolute container time (pts).
 
     - -ss before -i seeks with the container index (fast, partial read).
@@ -160,8 +209,9 @@ def extract_subtitle_window(settings: Settings, source: str, track: SubtitleTrac
       end of the window. A -t before -i does not stop it when only a subtitle
       stream is mapped: the whole rest of the file would be read.
     The caller converts pts to player time (minus the container start_time).
+    Returns what ffmpeg read from the input.
     """
-    args = [settings.ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y", *_input_args(source, allow_file)]
+    args = [settings.ffmpeg, "-hide_banner", "-nostdin", "-v", "verbose", "-y", *_input_args(source, allow_file)]
     if start_ms is not None and start_ms > 0:
         args += ["-ss", f"{(start_ms + start_time_ms) / 1000:.3f}"]
     args += ["-copyts", "-i", source, "-map", f"0:{track.index}"]
@@ -169,7 +219,9 @@ def extract_subtitle_window(settings: Settings, source: str, track: SubtitleTrac
         args += ["-to", f"{((start_ms or 0) + start_time_ms + duration_ms) / 1000:.3f}"]
     args += ["-c:s", "srt", "-f", "srt", str(output)]
     timeout = settings.timeout_full_s if duration_ms is None else settings.timeout_window_s
-    run(args, timeout, f"ffmpeg subtitle track {track.index} window {start_ms}+{duration_ms}")
+    stats = read_stats(run(args, timeout, f"ffmpeg subtitle track {track.index} window {start_ms}+{duration_ms}"))
+    log.info("read %.1f MiB, %d seeks", stats.bytes / 1048576, stats.seeks)
+    return stats
 
 
 def extract_audio_window(settings: Settings, source: str, output: Path,
