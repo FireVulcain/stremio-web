@@ -203,6 +203,11 @@ de libavformat.
 
 ## Installation et lancement (Windows)
 
+Pour l'usage courant, installer le launcher (`launcher/README.md`) : il installe
+le service dans `%LOCALAPPDATA%\StremioAutosync` et le lance avec Stremio, dans
+le même processus que l'UI. Les scripts ci-dessous servent au développement,
+depuis le dépôt.
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File autosync-service\scripts\install.ps1
 ```
@@ -265,6 +270,10 @@ Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` éga
   `{seq, reason: scene|seek|ahead|progress, summary, srtUrl, report}` (fichier
   supprimé à la fin du job).
 - `GET /result/<clé>.srt` renvoie le sous-titre corrigé.
+- `POST /ui-log` avec `{"events": [{event, jobId?, at, details}]}` : événements
+  de synchro de l'UI (voir `src/custom/autosync/uiLog.ts`), écrits dans le
+  journal du service (logger `autosync.ui`) pour diagnostiquer un problème à
+  partir des logs seuls. Renvoie `{ok, written}`. Détails dans `autosync/uilog.py`.
 
 ## Sécurité
 
@@ -281,6 +290,13 @@ Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` éga
 - Limites : taille de la requête et du sous-titre (`max_subtitle_bytes`, 5 Mio),
   jobs simultanés (`max_concurrent_jobs`, 2), jobs en attente (`max_queued_jobs`, 8),
   et un timeout sur chaque étape externe.
+- `/ui-log` : mêmes contrôles d'Origin et de Host, corps limité à 32 Kio,
+  50 événements par requête, 600 par minute. Seuls les noms d'événements connus
+  sont écrits, avec au plus 12 champs de valeurs simples (chaînes de 200
+  caractères au plus, sans retour à la ligne). Les URL sont masquées (`<url>`)
+  et les champs qui pourraient contenir une adresse de flux ou du texte de
+  sous-titre (`url`, `srtUrl`, `text`, `body`, `subtitle`...) sont refusés.
+  L'id du job est réduit à ses 8 premiers caractères, comme dans les autres lignes.
 
 ## Réglages
 
@@ -306,7 +322,10 @@ Calage progressif : `progressive_window_s` (60), `progressive_spacing_s` (360),
 `data/references/` garde la référence extraite par (vidéo, mode, fenêtres) : essayer
 un autre sous-titre sur la même vidéo saute ffmpeg. `data/results/` garde les
 résultats par (référence, contenu du sous-titre). Les logs vont dans la console et
-dans `data/logs/service.log`, une ligne par étape avec sa durée.
+dans `data/logs/service.log` (rotation à 2 Mo, 3 anciens fichiers gardés), une ligne par
+étape avec sa durée. Les lignes `ui <événement> job=<id> at=<heure UTC> ...`
+viennent de l'UI (`POST /ui-log`) : avec les lignes `job <id>` du service, elles
+retracent un job du clic à la piste sélectionnée.
 
 ## Tests
 

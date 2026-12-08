@@ -66,7 +66,7 @@ const makePlayer = () => {
 const deliver = (player, run, key, buffer, final, { listNow = true } = {}) => {
     const id = `ALASS_${key}`;
     const offer = run.offer(id, buffer, final);
-    if (!offer) return null;
+    if ('dropped' in offer) return offer;
     player.synced.add(id, ORIGINAL);
     if (offer.select) player.pending = id;
     if (listNow) player.list(id);
@@ -105,7 +105,7 @@ describe('autosync: partial then final', () => {
         const run = new SyncRun();
         run.jobDone();
         deliver(player, run, 'final', FINAL, true);
-        expect(deliver(player, run, 'late', PARTIAL, false)).toBeNull();
+        expect(deliver(player, run, 'late', PARTIAL, false)).toEqual({ dropped: 'late' });
         expect(player.selectedId).toBe('ALASS_final');
         expect(player.menu()).toContain('ALASS_final');
         expect(player.menu()).not.toContain('ALASS_late');
@@ -116,7 +116,7 @@ describe('autosync: partial then final', () => {
         const run = new SyncRun();
         deliver(player, run, 'interim7', FINAL, false);
         run.jobDone();
-        expect(deliver(player, run, 'final', FINAL, true)).not.toBeNull();
+        expect(deliver(player, run, 'final', FINAL, true)).not.toHaveProperty('dropped');
         expect(player.selectedId).toBe('ALASS_final');
         expect(player.menu().filter((id) => id.startsWith('ALASS_'))).toEqual(['ALASS_final']);
     });
@@ -125,7 +125,7 @@ describe('autosync: partial then final', () => {
         const player = makePlayer();
         const run = new SyncRun();
         deliver(player, run, 'interim3', PARTIAL, false);
-        expect(deliver(player, run, 'interim4', PARTIAL, false)).toBeNull();
+        expect(deliver(player, run, 'interim4', PARTIAL, false)).toEqual({ dropped: 'same-timings' });
     });
 
     test('a manual choice keeps the final unselected, but listed', () => {

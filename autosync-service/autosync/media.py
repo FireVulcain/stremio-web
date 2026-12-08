@@ -144,6 +144,8 @@ def run(args: list[str], timeout: int, what: str, env: dict | None = None) -> su
             timeout=timeout,
             shell=False,
             env={**os.environ, **env} if env else None,
+            # Under pythonw (launcher) a console tool would open a window.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired as error:
         raise MediaError(f"{what}: timeout after {timeout} s") from error

@@ -53,6 +53,12 @@ export type Offer = {
     select: boolean,
 };
 
+// A result that is not added: a partial after the end of the job, or one with
+// the timings of the last result.
+export type Drop = { dropped: 'late' | 'same-timings' };
+
+export const isDrop = (result: Offer | Drop): result is Drop => 'dropped' in result;
+
 // One click on the sync button: partial results, then the final one.
 export class SyncRun {
     private applied: { buffer: ArrayBuffer, final: boolean } | null = null;
@@ -60,6 +66,9 @@ export class SyncRun {
     private manual = false;
     private partials = 0;
     private readonly tracks = new Set<string>();
+
+    // originalId: the track the sync was made from.
+    constructor(readonly originalId: string | null = null) {}
 
     // The job is over: partial results still downloading are now useless.
     jobDone() {
@@ -76,13 +85,14 @@ export class SyncRun {
         this.manual = !this.owns(id);
     }
 
-    // A result arrived. Returns how to add it, or null to drop it: a partial
-    // after the end of the job, or one with the timings of the last result.
-    // The final result is always added after a partial, so that the menu ends
-    // on it even when the timings did not change.
-    offer(id: string, buffer: ArrayBuffer, final: boolean): Offer | null {
-        if (!final && this.done) return null;
-        if (this.applied && sameTimings(this.applied.buffer, buffer) && (!final || this.applied.final)) return null;
+    // A result arrived. Returns how to add it, or why it is dropped. The final
+    // result is always added after a partial, so that the menu ends on it even
+    // when the timings did not change.
+    offer(id: string, buffer: ArrayBuffer, final: boolean): Offer | Drop {
+        if (!final && this.done) return { dropped: 'late' };
+        if (this.applied && sameTimings(this.applied.buffer, buffer) && (!final || this.applied.final)) {
+            return { dropped: 'same-timings' };
+        }
         this.applied = { buffer, final };
         this.tracks.add(id);
         if (!final) this.partials += 1;

@@ -2,6 +2,7 @@
 
 import type { AlassMode } from './settings';
 import type { VideoTarget } from './resolveVideo';
+import type { UiEvent } from './uiLog';
 
 export type CandidateSubtitle =
     { url: string, name?: string } |
@@ -174,6 +175,28 @@ export const waitForJob = async (base: string, job: Job, onUpdate: (job: Job) =>
         throw new ServiceError(current.error ?? 'Échec de la synchro.');
     }
     return current;
+};
+
+// Sync events for the service log (see uiLog.ts). Fire and forget: an older
+// service without /ui-log, or one that is down, is simply ignored.
+export const sendUiEvents = async (base: string, events: UiEvent[]): Promise<void> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+        await fetch(`${base.replace(/\/$/, '')}/ui-log`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ events }),
+            mode: 'cors',
+            credentials: 'omit',
+            keepalive: true,
+            signal: controller.signal,
+        });
+    } catch {
+        // Nothing to do: the log never breaks the sync.
+    } finally {
+        clearTimeout(timeout);
+    }
 };
 
 // The page reads the result itself (with its Origin) and hands the bytes to the

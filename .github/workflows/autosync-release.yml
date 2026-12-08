@@ -121,7 +121,7 @@ jobs:
         working-directory: autosync-service
         run: |
           python -m pip install --disable-pip-version-check -q -r requirements.txt
-          python -m unittest tests.test_align tests.test_instance_lock
+          python -m unittest tests.test_align tests.test_instance_lock tests.test_ui_log tests.test_launcher
 
       - name: Package
         id: package
@@ -136,6 +136,9 @@ jobs:
           (cd build && zip -q -r -X ../dist/webui.zip .)
           version="$(jq -r .version package.json)-autosync.$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          # API of the service this UI needs: the launcher logs a mismatch.
+          service_api="$(sed -n 's/^export const SERVICE_API_VERSION = \([0-9][0-9]*\);.*/\1/p' src/custom/autosync/client.ts)"
+          test -n "$service_api"
           jq -n \
             --arg version "$version" \
             --arg commit "$COMMIT" \
@@ -144,7 +147,8 @@ jobs:
             --arg sha256 "$(sha256sum dist/webui.zip | cut -d' ' -f1)" \
             --arg builtAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            '{version: $version, commit: $commit, tree: $tree, upstream: $upstream, sha256: $sha256, builtAt: $builtAt, run: $run}' \
+            --argjson serviceApiVersion "$service_api" \
+            '{version: $version, commit: $commit, tree: $tree, upstream: $upstream, sha256: $sha256, serviceApiVersion: $serviceApiVersion, builtAt: $builtAt, run: $run}' \
             > dist/version.json
           cat dist/version.json
           # Rebased commits for the publish job (prerequisites: the branch as it was).

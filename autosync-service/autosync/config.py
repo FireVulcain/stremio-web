@@ -156,11 +156,14 @@ def _coerce(value: str, current):
     return value
 
 
-def load_settings() -> Settings:
+def load_settings(extra_config: Path | None = None) -> Settings:
+    """Defaults, then config.json next to the package, then extra_config (the
+    launcher's, in its install folder), then AUTOSYNC_* variables."""
     settings = Settings()
-    config_file = SERVICE_DIR / "config.json"
-    if config_file.is_file():
-        overrides = json.loads(config_file.read_text(encoding="utf-8"))
+    for config_file in (SERVICE_DIR / "config.json", extra_config):
+        if config_file is None or not config_file.is_file():
+            continue
+        overrides = json.loads(config_file.read_text(encoding="utf-8-sig"))
         for key, value in overrides.items():
             if hasattr(settings, key):
                 setattr(settings, key, value)

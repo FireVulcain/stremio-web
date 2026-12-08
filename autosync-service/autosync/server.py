@@ -34,6 +34,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
+from . import uilog
 from .config import API_VERSION, HOST, VERSION, Settings, load_settings
 from .logs import setup_logging
 from .pipeline import MODES, SyncError, SyncRequest, VideoSource, run_sync, summary
@@ -132,6 +133,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     active_by_key: dict[str, str] = {}
     semaphore = asyncio.Semaphore(settings.max_concurrent_jobs)
     opener = urllib.request.build_opener(_SafeRedirects)
+    ui_rate = uilog.RateLimit()
 
     # ---- CORS, Origin and Host enforcement ---------------------------------
 
@@ -266,8 +268,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise BadRequest("position.ms invalide.")
         return int(ms), value.get("playing") is not False
 
-    async def read_json(request: Request) -> dict:
-        limit = settings.max_subtitle_bytes * 4 // 3 + 64 * 1024
+    async def read_json(request: Request, limit: int | None = None) -> dict:
+        limit = limit or settings.max_subtitle_bytes * 4 // 3 + 64 * 1024
         length = request.headers.get("content-length")
         if length and int(length) > limit:
             raise BadRequest("Requête trop volumineuse.", 413)
@@ -465,6 +467,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 log.info("job %s: seek to %d ms", job.id[:8], position[0])
         return {"ok": True}
 
+    @app.post("/ui-log")
+    async def ui_log(request: Request):
+        """Sync events of the UI, written to the service log (see uilog.py)."""
+        payload = await read_json(request, uilog.MAX_BODY_BYTES)
+        return {"ok": True, "written": uilog.write_events(payload, ui_rate)}
+
     @app.get("/result/{name}")
     async def result(name: str):
         key = name.removesuffix(".srt")
@@ -513,6 +521,23 @@ def acquire_instance_lock(path: Path):
     return handle, None
 
 
+def server_configs(settings: Settings, ui_root: str = "") -> list:
+    """uvicorn configs of this process: the service, and the web UI when ui_root is set."""
+    import uvicorn
+
+    log.info("listening on http://%s:%d, origins %s", HOST, settings.port, settings.allowed_origins)
+    configs = [uvicorn.Config(create_app(settings), host=HOST, port=settings.port, log_level="warning",
+                              access_log=False, log_config=None)]
+    if ui_root:
+        # Same process, second listener: the web UI for the desktop shell.
+        from .uiserver import create_ui_app
+        ui_app = create_ui_app(ui_root, settings.ui_host, settings.ui_port)
+        configs.append(uvicorn.Config(ui_app, host=HOST, port=settings.ui_port, log_level="warning",
+                                      access_log=False, log_config=None))
+        log.info("web UI on http://%s:%d for Host %s, from %s", HOST, settings.ui_port, settings.ui_host, ui_root)
+    return configs
+
+
 def main() -> None:
     import uvicorn
 
@@ -527,16 +552,7 @@ def main() -> None:
     missing = settings.check_binaries()
     if missing:
         log.error("missing binaries: %s", ", ".join(missing))
-    log.info("listening on http://%s:%d, origins %s", HOST, settings.port, settings.allowed_origins)
-    configs = [uvicorn.Config(create_app(settings), host=HOST, port=settings.port, log_level="warning",
-                              access_log=False)]
-    if settings.ui_root:
-        # Same process, second listener: the web UI for the desktop shell.
-        from .uiserver import create_ui_app
-        ui_app = create_ui_app(settings.ui_root, settings.ui_host, settings.ui_port)
-        configs.append(uvicorn.Config(ui_app, host=HOST, port=settings.ui_port, log_level="warning", access_log=False))
-        log.info("web UI on http://%s:%d for Host %s, from %s", HOST, settings.ui_port, settings.ui_host,
-                 settings.ui_root)
+    configs = server_configs(settings, settings.ui_root)
 
     async def serve() -> None:
         servers = [uvicorn.Server(config) for config in configs]

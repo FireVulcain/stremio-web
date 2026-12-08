@@ -7,9 +7,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { languages, useToast } from 'stremio/common';
-import { candidateFromTrack, checkHealth, fetchResult, sendPosition, SERVICE_API_VERSION, ServiceError, startSync, waitForJob } from './client';
+import { candidateFromTrack, checkHealth, fetchResult, sendPosition, sendUiEvents, SERVICE_API_VERSION, ServiceError, startSync, waitForJob } from './client';
 import type { Health, InterimResult, Job, JobResult, PlayerPosition } from './client';
-import { SyncedTracks, SyncRun } from './syncSession';
+import { isDrop, SyncedTracks, SyncRun } from './syncSession';
+import { UiLog } from './uiLog';
+import type { UiRunLog } from './uiLog';
 import { resolveVideo } from './resolveVideo';
 import type { StreamLike, StatisticsSelection } from './resolveVideo';
 import { loadSettings, MODE_LABELS, MODE_TITLES, MODES, saveMode } from './settings';
@@ -77,6 +79,18 @@ export type AlassSyncProps = {
 };
 
 // useToast declares show only; the provider also returns an id and removes by id.
+// A synced track to select once stremio-video lists it.
+type PendingSelection = {
+    id: string,
+    final: boolean,
+    step?: number,
+    at: number,
+    log: UiRunLog,
+};
+
+// Kind of subtitle picked in the menu, for the service log (never an id or a URL).
+type PickKind = 'off' | 'embedded' | 'synced-own' | 'synced-other' | 'source' | 'original';
+
 type Toasts = {
     show: (options: { type: string, title: string, message?: string, timeout: number }) => unknown,
     remove?: (id: unknown) => void,
@@ -102,6 +116,9 @@ const remaining = (seconds: number) => {
     if (seconds < 60) return 'moins d\'1 min';
     return `environ ${Math.round(seconds / 60)} min`;
 };
+
+const errorName = (error: unknown) =>
+    error instanceof ServiceError ? 'service' : error instanceof Error ? error.name : typeof error;
 
 const shortLanguage = (lang: string) => {
     const language = languages.find(lang);
@@ -139,7 +156,11 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
     const [syncedVersion, setSyncedVersion] = useState(0);
     // The latest run, told about the tracks the user picks in the menu.
     const activeRun = useRef<SyncRun | null>(null);
-    const pendingSelection = useRef<string | null>(null);
+    const pendingSelection = useRef<PendingSelection | null>(null);
+    // Sync events for the service log (uiLog.ts), and the log of the latest run.
+    const [uiLog] = useState(() => new UiLog((events) => sendUiEvents(settings.serviceUrl, events)));
+    const activeLog = useRef<UiRunLog | null>(null);
+    const lastPick = useRef<PickKind | null>(null);
     const menuPropsRef = useRef(menuProps);
     menuPropsRef.current = menuProps;
     const videoStateRef = useRef(video.state);
@@ -185,32 +206,44 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         synced.current.clear();
         setSyncedVersion((version) => version + 1);
         activeRun.current = null;
+        activeLog.current = null;
+        lastPick.current = null;
         pendingSelection.current = null;
         setState('idle');
         setStep(null);
     }, [videoStream]);
 
-    useEffect(() => () => abortRef.current?.abort(), []);
+    useEffect(() => () => {
+        abortRef.current?.abort();
+        uiLog.flush();
+    }, [uiLog]);
 
     // Select the synced track once stremio-video lists it.
     useEffect(() => {
-        const id = pendingSelection.current;
-        if (id === null) return;
+        const pending = pendingSelection.current;
+        if (pending === null) return;
         const props = menuPropsRef.current;
-        const track = props.extraSubtitlesTracks.find((candidate) => candidate.id === id);
+        const track = props.extraSubtitlesTracks.find((candidate) => candidate.id === pending.id);
         if (track) {
             pendingSelection.current = null;
             props.onExtraSubtitlesTrackSelected(track);
             // The offset is in the file now: drop any manual delay.
             props.onExtraSubtitlesDelayChanged(0);
+            pending.log.log('track-selected', { final: pending.final, step: pending.step, waitedMs: Date.now() - pending.at });
         }
     }, [menuProps.extraSubtitlesTracks]);
 
     const run = useCallback(async () => {
         const props = menuPropsRef.current;
+        const log = uiLog.run();
+        const playerPosition = (): PlayerPosition | undefined => {
+            const { time, paused } = videoStateRef.current;
+            return typeof time === 'number' && Number.isFinite(time) ? { ms: Math.max(0, Math.round(time)), playing: paused === false } : undefined;
+        };
         const selected = props.extraSubtitlesTracks.find((track) => track.id === props.selectedExtraSubtitlesTrackId);
         const source = selected ? synced.current.sourceOf(selected.id) ?? selected : null;
         if (!source) {
+            log.log('click', { mode, started: false, why: 'no-source', embedded: props.selectedExtraSubtitlesTrackId === null });
             toast.show({
                 type: 'info',
                 title: TITLE,
@@ -221,6 +254,21 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         }
         const target = resolveVideo(stream, streamingServer.selected?.transportUrl, streamingServer.selected?.statistics);
         const candidate = candidateFromTrack(source);
+        const audio = selectedAudio(video.state.audioTracks, video.state.selectedAudioTrackId);
+        const position = playerPosition();
+        log.log('click', {
+            mode,
+            started: Boolean(target && candidate),
+            why: !target ? 'unsupported-stream' : !candidate ? 'unreadable-subtitle' : undefined,
+            positionMs: position?.ms,
+            playing: position?.playing,
+            lang: source.lang,
+            origin: source.origin,
+            subKind: candidate ? 'url' in candidate ? 'url' : 'file' : undefined,
+            audioOrdinal: audio?.ordinal,
+            resync: selected !== source,
+            replaces: abortRef.current !== null,
+        });
         if (!target || !candidate) {
             toast.show({
                 type: 'error',
@@ -234,24 +282,25 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         abortRef.current?.abort();
         const controller = new AbortController();
         abortRef.current = controller;
-        const session = new SyncRun();
+        const session = new SyncRun(source.id);
         activeRun.current = session;
+        activeLog.current = log;
+        lastPick.current = null;
         setState('syncing');
         setStep('Envoi au service');
+        // Where the run was, for the log of an error or an abort.
+        let phase = 'start';
         try {
             const options = mode === 'samples' ?
                 { sampleMinutes: settings.sampleMinutes }
                 :
                 mode === 'window' ? { windowMinutes: settings.windowMinutes } : undefined;
-            const audio = selectedAudio(video.state.audioTracks, video.state.selectedAudioTrackId);
-            const playerPosition = (): PlayerPosition | undefined => {
-                const { time, paused } = videoStateRef.current;
-                return typeof time === 'number' && Number.isFinite(time) ? { ms: Math.max(0, Math.round(time)), playing: paused === false } : undefined;
-            };
-            const position = playerPosition();
             const clickedAt = Date.now();
             const started = await startSync(settings.serviceUrl, { video: target, subtitle: candidate, mode, options, audio, position }, controller.signal);
             setServiceUp(true);
+            log.setJob(started.jobId);
+            log.log('job-started', { status: started.status, afterMs: Date.now() - clickedAt });
+            phase = 'job';
             const toasts = toast as unknown as Toasts;
 
             const addTrack = (key: string, buffer: ArrayBuffer, step?: number) => {
@@ -296,29 +345,57 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             // in the menu stops the selection.
             let interimSeq = 0;
             let interimLoading = false;
-            // True when the result was added.
+            // Partial results seen in the job status, for the log: each one ends
+            // up applied or ignored (superseded by a newer one, late, ...).
+            let seenSeq = 0;
+            let waiting: number[] = [];
+            let failedSeq = 0;
+            const ignoreWaiting = (below: number, why: string) => {
+                for (const seq of waiting.filter((other) => other < below)) log.log('partial-ignored', { seq, why });
+                waiting = waiting.filter((other) => other >= below);
+            };
             const apply = (key: string, buffer: ArrayBuffer, final: boolean) => {
                 const offer = session.offer(`${TRACK_PREFIX}${key}`, buffer, final);
-                if (!offer) return false;
+                if (isDrop(offer)) return offer;
                 const id = addTrack(key, buffer, offer.step);
-                if (offer.select) pendingSelection.current = id;
-                return true;
+                if (offer.select) pendingSelection.current = { id, final, step: offer.step, at: Date.now(), log };
+                return offer;
             };
             const applyInterim = async (result: InterimResult) => {
                 interimLoading = true;
+                ignoreWaiting(result.seq, 'superseded');
+                waiting = waiting.filter((other) => other !== result.seq);
                 try {
                     const buffer = await fetchResult(result.srtUrl, controller.signal);
-                    if (controller.signal.aborted || session.finished) return;
+                    if (controller.signal.aborted || session.finished) {
+                        log.log('partial-ignored', { seq: result.seq, why: controller.signal.aborted ? 'aborted' : 'late' });
+                        return;
+                    }
                     interimSeq = result.seq;
                     const title = INTERIM_TITLES[result.reason];
-                    apply(resultKey(result, `${started.jobId}i${result.seq}`), buffer, false);
+                    const offer = apply(resultKey(result, `${started.jobId}i${result.seq}`), buffer, false);
+                    if (isDrop(offer)) {
+                        log.log('partial-ignored', { seq: result.seq, why: offer.dropped });
+                    } else {
+                        log.log('partial-applied', { seq: result.seq, step: offer.step, selected: offer.select, reason: result.reason });
+                    }
                     if (title) {
                         clearProgress();
                         toasts.show({ type: 'info', title, message: result.summary, timeout: 6000 });
                     }
                 } catch (error) {
                     // The next result or the final one will come: not fatal.
-                    if (!controller.signal.aborted) console.warn('alass: interim result not loaded', error);
+                    if (controller.signal.aborted) {
+                        log.log('partial-ignored', { seq: result.seq, why: 'aborted' });
+                    } else {
+                        console.warn('alass: interim result not loaded', error);
+                        // Retried on the next poll: logged once.
+                        if (failedSeq !== result.seq) {
+                            failedSeq = result.seq;
+                            log.log('partial-ignored', { seq: result.seq, why: 'load-failed', error: errorName(error),
+                                message: error instanceof Error ? error.message : undefined });
+                        }
+                    }
                 } finally {
                     interimLoading = false;
                 }
@@ -330,8 +407,9 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 const now = playerPosition();
                 if (!now) return;
                 const expected = sent ? sent.ms + (sent.playing ? Date.now() - sent.at : 0) : null;
-                if (expected !== null && Math.abs(now.ms - expected) <= SEEK_MS && sent && now.playing === sent.playing &&
-                    Date.now() - sent.at < POSITION_REFRESH_MS) return;
+                const jumped = expected !== null && Math.abs(now.ms - expected) > SEEK_MS;
+                if (!jumped && sent && now.playing === sent.playing && Date.now() - sent.at < POSITION_REFRESH_MS) return;
+                if (jumped && expected !== null) log.log('seek', { fromMs: Math.round(expected), toMs: now.ms, playing: now.playing });
                 sent = { ...now, at: Date.now() };
                 sendPosition(settings.serviceUrl, jobId, now, controller.signal).catch(() => undefined);
             };
@@ -346,6 +424,20 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                     showProgress(`${session.showsPartial ? 'Calage en cours' : 'Étape'} : ${stepName}${eta}`, newStage);
                 }
                 if (current.status === 'running') followPlayer(current.jobId);
+                if (current.interim && current.interim.seq > seenSeq) {
+                    const { correction } = current.interim.report;
+                    seenSeq = current.interim.seq;
+                    waiting.push(seenSeq);
+                    log.log('partial-received', {
+                        seq: seenSeq,
+                        reason: current.interim.reason,
+                        stage: current.stage,
+                        afterMs: Date.now() - clickedAt,
+                        offsetMs: correction.offsetMs,
+                        ratio: correction.ratio,
+                        splits: correction.splits,
+                    });
+                }
                 // A fast final result makes partial ones useless: wait interimDelayMs first.
                 if (current.interim && current.interim.seq > interimSeq && !interimLoading &&
                     Date.now() - clickedAt >= settings.interimDelayMs) {
@@ -355,15 +447,42 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             const job: Job = await waitForJob(settings.serviceUrl, started, onUpdate, controller.signal);
             // From here on, a partial result still downloading is dropped.
             session.jobDone();
+            ignoreWaiting(Infinity, 'late');
             clearProgress();
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted) {
+                log.log('aborted', { phase });
+                return;
+            }
             if (!job.result) throw new ServiceError('Le service n\'a pas renvoyé de résultat.');
+            const { report } = job.result;
+            log.log('final-received', {
+                stage: report.stage,
+                method: report.method,
+                cached: report.cached === true,
+                warnings: report.warnings.length,
+                offsetMs: report.correction.offsetMs,
+                ratio: report.correction.ratio,
+                splits: report.correction.splits,
+                elapsedS: report.elapsedS,
+                afterMs: Date.now() - clickedAt,
+            });
+            phase = 'final';
 
             const buffer = await fetchResult(job.result.srtUrl, controller.signal);
-            if (controller.signal.aborted) return;
-            const { warnings, cached } = job.result.report;
+            if (controller.signal.aborted) {
+                log.log('aborted', { phase });
+                return;
+            }
+            const { warnings, cached } = report;
             const replacesPartial = session.showsPartial;
-            apply(resultKey(job.result, job.jobId), buffer, true);
+            const offer = apply(resultKey(job.result, job.jobId), buffer, true);
+            if (isDrop(offer)) {
+                log.log('final-applied', { added: false, why: offer.dropped });
+            } else {
+                log.log('final-applied', { added: true, selected: offer.select, replacesPartial });
+                if (!offer.select) log.log('final-not-selected', { pick: lastPick.current, replacesPartial });
+            }
+            phase = 'done';
             const notSelected = session.overridden ?
                 ['Ajouté sans être sélectionné : tu as choisi un autre sous-titre entre-temps.'] : [];
             toasts.show({
@@ -376,8 +495,13 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             setState('done');
             setStep(null);
         } catch (error) {
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted) {
+                log.log('aborted', { phase });
+                return;
+            }
             const message = error instanceof ServiceError ? error.message : 'Erreur inattendue.';
+            log.log('error', { message, phase, error: errorName(error),
+                detail: !(error instanceof ServiceError) && error instanceof Error ? error.message : undefined });
             if (message.includes('injoignable')) setServiceUp(false);
             setState('error');
             setStep(null);
@@ -385,7 +509,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         } finally {
             if (abortRef.current === controller) abortRef.current = null;
         }
-    }, [mode, settings, stream, streamingServer.selected, toast, video]);
+    }, [mode, settings, stream, streamingServer.selected, toast, uiLog, video]);
 
     const onClick = useCallback(() => {
         if (state === 'syncing') return;
@@ -447,18 +571,23 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
 
     // Picks made in the menu are the user's: a choice other than the running
     // sync's own tracks keeps that sync from selecting its next result.
-    const notePick = useCallback((id: string | null) => {
+    const notePick = useCallback((id: string | null, embedded = false) => {
         const session = activeRun.current;
         if (!session) return;
+        const kind: PickKind = embedded ? 'embedded' : id === null ? 'off' : session.owns(id) ? 'synced-own' :
+            id.startsWith(TRACK_PREFIX) ? 'synced-other' : id === session.originalId ? 'source' : 'original';
         session.picked(id);
-        if (session.overridden && session.owns(pendingSelection.current)) pendingSelection.current = null;
+        const cancelsSelection = session.overridden && session.owns(pendingSelection.current?.id ?? null);
+        if (cancelsSelection) pendingSelection.current = null;
+        lastPick.current = kind;
+        activeLog.current?.log('manual-pick', { kind, duringJob: !session.finished, overrides: session.overridden, cancelsSelection });
     }, []);
     const onExtraSubtitlesTrackSelected = useCallback((track: Track | null) => {
         notePick(track?.id ?? null);
         menuPropsRef.current.onExtraSubtitlesTrackSelected(track);
     }, [notePick]);
     const onSubtitlesTrackSelected = useCallback((track: unknown) => {
-        notePick(null);
+        notePick(null, true);
         menuPropsRef.current.onSubtitlesTrackSelected?.(track);
     }, [notePick]);
     const hasEmbeddedCallback = typeof menuProps.onSubtitlesTrackSelected === 'function';
