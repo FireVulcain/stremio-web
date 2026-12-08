@@ -3,7 +3,12 @@
 The video has no text subtitle track: the reference is the audio track the
 player plays. Track 1 (kor) is on time, track 0 (rus, default) is a voice-over
 1.5 s late. Audio alignment is less precise than a text reference (voice
-activity onsets, AAC priming): the tolerance is 250 ms.
+activity onsets): the tolerance is 250 ms.
+
+The AAC priming gives the container a negative start_time (-64 ms here).
+Players show the video from start_time, so speech placed at t in the source
+WAV is heard at t - start_time: the expected offsets move by the same amount,
+as for test.mkv in the subtitle cases.
 
 python tests/run_audio_cases.py [MEDIA_DIR]
 """
@@ -11,6 +16,7 @@ python tests/run_audio_cases.py [MEDIA_DIR]
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -29,6 +35,10 @@ def main() -> int:
     expected = json.loads((media / "expected.json").read_text(encoding="utf-8"))
     settings = load_settings()
     video_path = media / "test_audio.mkv"
+    start = subprocess.run([settings.ffprobe, "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0",
+                            str(video_path)], capture_output=True, text=True, check=True).stdout.strip()
+    start_shift_ms = -round(float(start) * 1000)
+    print(f"start_time {start} s: expected offsets {start_shift_ms:+d} ms")
     video = VideoSource(url=str(video_path), key=f"audio-test:{video_path.stat().st_mtime}", allow_file=True)
     failures = 0
     with tempfile.TemporaryDirectory() as cache_dir:
@@ -44,7 +54,7 @@ def main() -> int:
             correction = report["correction"]
             problems = []
             # Track 0 (and the default track, which is track 0) speaks 1.5 s late.
-            late = VOICE_OVER_DELAY_MS if ordinal in (0, None) else 0
+            late = (VOICE_OVER_DELAY_MS if ordinal in (0, None) else 0) + start_shift_ms
             want_index = 0 if ordinal in (0, None) else 1
             if report["method"] != "audio" or report["reference"].get("audioIndex") != want_index:
                 problems.append(f"reference {report['reference']}")
@@ -55,12 +65,13 @@ def main() -> int:
                 if correction["splits"] < 1:
                     problems.append("cut not found")
                 main_offset = correction["segments"][0]["offset_ms"] if correction["segments"] else main_offset
-            if abs(main_offset - (truth["offsetMs"] + late)) > TOLERANCE_MS:
+            error = main_offset - (truth["offsetMs"] + late)
+            if abs(error) > TOLERANCE_MS:
                 problems.append(f"offset {main_offset} != {truth['offsetMs'] + late}")
             stages = ">".join(stage["name"] for stage in report["stages"])
             failures += bool(problems)
             print(f"{'OK  ' if not problems else 'FAIL'} {name:10s} {mode:8s} a:{ordinal} {summary(report)} | {stages}"
-                  f" | {report['elapsedS']} s {'; '.join(problems)}")
+                  f" | erreur {error:+d} ms | {report['elapsedS']} s {'; '.join(problems)}")
     print("all passed" if failures == 0 else f"{failures} failure(s)")
     return 1 if failures else 0
 
