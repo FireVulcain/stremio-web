@@ -68,6 +68,13 @@ En modes `samples` et `window`, la référence ne couvre que les fenêtres, mais
 candidat est complet : alass trouve un seul décalage et un seul ratio pour tout le
 fichier et les applique directement.
 
+En analyse complète, alass place chaque coupure au mieux pour tout le fichier et
+peut ranger la dernière réplique avant une coupure (ou la première après) du
+mauvais côté, à plusieurs secondes de sa ligne. Les répliques voisines de chaque
+coupure sont donc revues une par une, en partant de la coupure : celle qui tombe
+sur une réplique de la référence avec le décalage de l'autre côté, et pas avec le
+sien, change de côté. La première qui ne le fait pas arrête la revue.
+
 **Correction par zones.** Quand les extraits sont en désaccord (coupure) et que
 l'analyse complète ne tourne pas (mode `samples`, ou `auto` au-delà de
 `auto_full_max_bytes`), chaque fenêtre reçoit son propre décalage (alass sur

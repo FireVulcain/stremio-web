@@ -535,6 +535,11 @@ def _align(settings: Settings, request: SyncRequest, candidate: list[subs.Cue], 
     if len(after_raw) != len(aligned):
         log.warning("alass returned %d cues for %d", len(after_raw), len(aligned))
     correction = align.measure(aligned, after_raw)
+    if not is_audio and len(correction.segments) > 1:
+        after_raw, moved = align.refine_borders(aligned, after_raw, reference_aligned, correction.ratio)
+        if moved:
+            log.info("cut borders: %d cue(s) moved to the other side of a cut", moved)
+            correction = align.measure(aligned, after_raw)
     corrected = _apply(candidate, aligned, after_raw, correction.ratio)
 
     if windows:

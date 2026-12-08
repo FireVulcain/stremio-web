@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from autosync.align import FPS, measure, ratio_label  # noqa: E402
+from autosync.align import FPS, measure, ratio_label, refine_borders  # noqa: E402
 from autosync.subs import Cue  # noqa: E402
 
 FPS_BY_LABEL = {label: fps for fps, label in FPS}
@@ -101,6 +101,40 @@ class LabelTest(unittest.TestCase):
         self.assertEqual(ratio_label(1.001), "24/23,976 ou 30/29,97")
         self.assertEqual(ratio_label(1 / 1.001), "23,976/24 ou 29,97/30")
         self.assertIsNone(ratio_label(1.07))
+
+
+class RefineBordersTest(unittest.TestCase):
+    """The case of the real episode (cuts2, full analysis): alass put the last cue
+    before a cut on the far side, 5 s away from its line."""
+
+    def setUp(self):
+        # Reference every 4 s; the candidate is +1.5 s before the cut at 100 s, +6.5 s after.
+        self.reference = [Cue(t, t + 1500, str(t)) for t in range(0, 200_000, 4000)]
+        self.before = [Cue(c.start + (1500 if c.start < 100_000 else 6500), c.end, c.text) for c in self.reference]
+
+    def corrected(self, wrong: set[int]) -> list[Cue]:
+        out = []
+        for i, (b, r) in enumerate(zip(self.before, self.reference)):
+            offset = -6500 if (r.start >= 100_000) != (i in wrong) else -1500
+            out.append(Cue(b.start + offset, b.end + offset, b.text))
+        return out
+
+    def test_cue_on_the_wrong_side_moves(self):
+        last_before = max(i for i, r in enumerate(self.reference) if r.start < 100_000)
+        after, moved = refine_borders(self.before, self.corrected({last_before, last_before + 1}), self.reference, 1.0)
+        self.assertEqual(moved, 2)
+        self.assertEqual([c.start for c in after], [r.start for r in self.reference])
+
+    def test_correct_cut_is_left_alone(self):
+        after, moved = refine_borders(self.before, self.corrected(set()), self.reference, 1.0)
+        self.assertEqual(moved, 0)
+
+    def test_cue_without_a_line_stays(self):
+        # No reference line for the cue at 96 s: nothing says which side it belongs to.
+        last_before = max(i for i, r in enumerate(self.reference) if r.start < 100_000)
+        reference = [r for i, r in enumerate(self.reference) if i != last_before]
+        after, moved = refine_borders(self.before, self.corrected({last_before}), reference, 1.0)
+        self.assertEqual(moved, 0)
 
 
 if __name__ == "__main__":

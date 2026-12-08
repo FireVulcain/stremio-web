@@ -135,6 +135,53 @@ def measure(before: list[Cue], after: list[Cue]) -> Correction:
     return Correction(ratio, main.offset_ms, ratio_label(ratio), segments)
 
 
+# Cues on each side of a cut that refine_borders may move to the other side.
+BORDER_CUES = 6
+BORDER_MATCH_MS = 300
+
+
+def _matches(starts: list[int], time_ms: float) -> bool:
+    i = bisect.bisect_left(starts, time_ms)
+    return any(0 <= k < len(starts) and abs(starts[k] - time_ms) <= BORDER_MATCH_MS for k in (i - 1, i))
+
+
+def refine_borders(before: list[Cue], after: list[Cue], reference: list[Cue], ratio: float) -> tuple[list[Cue], int]:
+    """Move the cues next to a cut to the side whose offset matches the reference.
+
+    alass places each cut at the cheapest point for the whole file, and can put
+    the last cue before a cut (or the first after it) on the wrong side: that cue
+    then lands seconds away from its line. For each cut, cues are checked from
+    the cut outwards, as in the zone correction: a cue that matches a reference
+    cue with the offset of the other side, and not with its own, moves to the
+    other side. The first cue that does not stops the walk, so zones stay
+    contiguous. Returns the new cues and how many moved.
+    """
+    starts = sorted(cue.start for cue in reference)
+    if len(before) != len(after) or len(before) < 2 or not starts:
+        return after, 0
+    offsets = [a.start - ratio * b.start for b, a in zip(before, after)]
+    result = list(after)
+    moved = 0
+    for i in range(1, len(before)):
+        left, right = offsets[i - 1], offsets[i]
+        if abs(right - left) <= SEGMENT_JUMP_MS:
+            continue
+        # Right side cues taken by the left offset, then the reverse.
+        for step, own, other, first in ((1, right, left, i), (-1, left, right, i - 1)):
+            k = first
+            while 0 <= k < len(before) and abs(k - first) < BORDER_CUES and abs(offsets[k] - own) <= SEGMENT_JUMP_MS:
+                time_own = ratio * before[k].start + own
+                time_other = ratio * before[k].start + other
+                if not (_matches(starts, time_other) and not _matches(starts, time_own)):
+                    break
+                delta = round(time_other - result[k].start)
+                result[k] = Cue(result[k].start + delta, result[k].end + delta, result[k].text)
+                offsets[k] = other
+                moved += 1
+                k += step
+    return result, moved
+
+
 def _segment(points: list[tuple[int, float]]) -> Segment:
     return Segment(
         start_ms=int(points[0][0]),
