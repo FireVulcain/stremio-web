@@ -1,0 +1,103 @@
+// Fork addition: the upstream SpeedMenu styles, with a grid of 0.1 steps. See CUSTOM.md.
+
+@import (reference) '~@stremio/stremio-colors/less/stremio-colors.less';
+
+:import('~stremio/components/Slider/styles.less') {
+    slider-thumb: thumb;
+}
+
+.speed-menu-container {
+    width: 30rem;
+    max-width: 100%;
+    display: flex;
+    flex-direction: column;
+
+    .title {
+        flex: none;
+        align-self: stretch;
+        font-weight: 700;
+        color: var(--foreground-color-primary);
+        padding: 1rem;
+        text-align: center;
+    }
+
+    .main-container {
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+        padding-bottom: 1rem;
+
+        .top-container {
+            display: flex;
+            flex-direction: column;
+            flex: none;
+            min-height: 3rem;
+            gap: 0.5rem;
+            padding: 0.5rem 0;
+
+            .speed-title {
+                font-weight: 700;
+                text-align: center;
+                color: var(--foreground-color-primary);
+                font-variant-numeric: tabular-nums;
+            }
+        }
+
+        .slider {
+            --track-size: 0.35rem;
+            --thumb-size: 1rem;
+
+            flex: none;
+            min-height: calc(var(--thumb-size) * 2);
+            align-self: stretch;
+            margin: 0.5rem var(--thumb-size) 0;
+            position: relative;
+
+            .slider-thumb {
+                background-color: @color-secondaryvariant1-light4;
+                transition: transform 150ms ease;
+
+                &:after {
+                    content: "";
+                    position: absolute;
+                    top: 0;
+                    bottom: 0;
+                    left: 0;
+                    right: 0;
+                    border-radius: 100%;
+                    box-shadow: 0 0 0 0.25rem white inset;
+                }
+            }
+
+            &:hover .slider-thumb {
+                transform: translateX(-50%) scale(1.2);
+            }
+        }
+
+        // One row per whole number, one column per tenth (placed inline).
+        .options-container {
+            display: grid;
+            grid-template-columns: repeat(10, minmax(0, 1fr));
+            gap: 0.25rem;
+            padding: 0 1rem;
+
+            .speed-button {
+                padding: 0.2rem 0;
+                border-radius: var(--border-radius);
+                text-align: center;
+                color: var(--foreground-color-primary);
+                font-variant-numeric: tabular-nums;
+                transition: background-color 150ms ease, color 150ms ease;
+
+                &:hover, &:focus {
+                    background-color: var(--surface-background-color);
+                }
+
+                &.active {
+                    background-color: var(--surface-background-color);
+                    color: var(--accent-background-color);
+                }
+            }
+        }
+    }
+}
