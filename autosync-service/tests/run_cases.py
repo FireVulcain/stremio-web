@@ -85,8 +85,9 @@ def main() -> int:
             failures += bool(problems)
             print(f"{status} {name:10s} {mode:8s} {summary(report)} | warnings={len(report['warnings'])} "
                   f"| {'>'.join(stages)} | {report['read']['bytes'] / 1048576:.1f} MiB | {report['elapsedS']} s {'; '.join(problems)}")
-    # Size guard: above auto_full_max_bytes, no full analysis: zones with the cut located.
-    guarded = dataclasses.replace(settings, auto_full_max_bytes=1_000_000)
+    # Size guard: above auto_full_max_bytes, a track that cannot be read through
+    # the index gets no full analysis: zones with the cut located.
+    guarded = dataclasses.replace(settings, auto_full_max_bytes=1_000_000, index_read=False)
     with tempfile.TemporaryDirectory() as workdir:
         request = SyncRequest(video=video, subtitle=(media / "cut.srt").read_bytes(), mode="auto")
         report, _ = run_sync(guarded, request, Path(workdir), Path(workdir) / "refs")
@@ -94,6 +95,30 @@ def main() -> int:
     guard_ok = stages == ["samples-2", "zones"] and len(report.get("cuts") or []) == 1
     failures += not guard_ok
     print(f"{'OK  ' if guard_ok else 'FAIL'} size guard: {'>'.join(stages)} | {report['warnings']}")
+
+    # Same size, track indexed: the estimated time decides. Under the limit, zones
+    # give the provisional result, then the full analysis read through the index
+    # replaces it. Over the limit, zones only, as with the size guard.
+    for limit, expected in ((600, ["samples-2", "zones", "full"]), (0, ["samples-2", "zones"])):
+        timed = dataclasses.replace(settings, auto_full_max_bytes=1_000_000, auto_full_max_targeted_s=limit)
+        temporary = []
+        steps = []
+        with tempfile.TemporaryDirectory() as workdir:
+            request = SyncRequest(video=video, subtitle=(media / "cut.srt").read_bytes(), mode="auto")
+            report, _ = run_sync(timed, request, Path(workdir), Path(workdir) / "refs",
+                                 lambda step, stage=None, eta_s=None: steps.append((step, stage, eta_s)),
+                                 lambda temp, srt: temporary.append((temp, srt)))
+        stages = [stage["name"] for stage in report["stages"]]
+        plan = report.get("autoFull") or {}
+        etas = [eta for _, _, eta in steps if eta is not None]
+        ok = stages == expected and plan.get("by") == "time"
+        if limit:
+            ok = ok and len(temporary) == 1 and temporary[0][0].get("provisional") and                 temporary[0][0]["stage"] == "zones" and bool(etas) and report["fullRead"]["method"] == "targeted"
+        else:
+            ok = ok and not temporary and plan.get("run") is False
+        failures += not ok
+        print(f"{'OK  ' if ok else 'FAIL'} time guard {limit} s: {'>'.join(stages)} | estimate {plan.get('estimateS')} s"
+              f" | provisional {[summary(t) for t, _ in temporary]} | eta {etas[:3]} | {report['warnings']}")
     print("all passed" if failures == 0 else f"{failures} failure(s)")
     return 1 if failures else 0
 

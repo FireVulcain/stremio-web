@@ -57,6 +57,9 @@ class Settings:
     # auto mode: above this file size, no automatic switch to the full analysis
     # (the toast proposes it, with the size).
     auto_full_max_bytes: int = 8_000_000_000
+    # In auto, over auto_full_max_bytes, a reference track indexed in the Cues
+    # still gets the full analysis when its targeted read is estimated under this.
+    auto_full_max_targeted_s: int = 600
     # Samples that disagree, without a full analysis: extra windows to locate
     # the cuts, within this read budget, until a cut is known to about this.
     cut_search_max_bytes: int = 4_000_000_000

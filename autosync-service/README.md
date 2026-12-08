@@ -38,7 +38,7 @@ Le résultat est un SRT servi sur `/result/<clé>.srt`.
 
 | Mode | Référence lue | alass | Usage |
 | --- | --- | --- | --- |
-| `auto` (défaut) | comme `samples`, puis toute la piste si une coupure apparaît ou si les extraits sont peu fiables ; en repli audio, toute la piste d'emblée | selon l'étape | usage courant |
+| `auto` (défaut) | comme `samples`, puis toute la piste si une coupure apparaît ou si les extraits sont peu fiables (voir le garde-fou ci-dessous) ; en repli audio, toute la piste d'emblée | selon l'étape | usage courant |
 | `samples` | 3 fenêtres de 2 min à 5 %, 48 % et 85 % de la vidéo, élargies à 4 min si besoin | sans coupures, détection du framerate | analyse rapide seule |
 | `window` | les 15 premières minutes | sans coupures, détection du framerate | flux où le seek ne marche pas |
 | `full` | toute la piste | avec coupures | montages différents ; lit tout le fichier |
@@ -47,9 +47,26 @@ Les extraits de 2 min ne sont élargis à 4 min que si une fenêtre a moins de 8
 répliques de référence (ou moins de 25 en tout). Si les fenêtres donnent des
 décalages différents de plus de 400 ms avec assez de répliques chacune (coupure
 probable), ou si les répliques correspondent mal, `auto` passe directement à
-l'analyse complète. Elle n'est pas lancée d'office si le fichier dépasse
-`auto_full_max_bytes` (8 Go par défaut) : le toast la propose avec la taille à
-lire. Chaque étape s'affiche dans un toast.
+l'analyse complète. Garde-fou :
+- fichier de moins de `auto_full_max_bytes` (8 Go par défaut) : analyse complète ;
+- au-delà, si la piste de référence est indexée dans les Cues d'un fichier
+  distant (debrid), c'est la durée estimée de la lecture ciblée qui décide :
+  analyse complète si elle est sous `auto_full_max_targeted_s` (600 s, soit
+  10 min), sinon correction par zones. Le rapport donne la décision et
+  l'estimation (`autoFull`) ;
+- sinon (piste non indexée, torrent, repli audio) : pas d'analyse complète
+  d'office, le toast la propose avec la taille à lire (ou la durée estimée).
+
+**Pendant un long calcul.** Un toast de progression donne l'étape et, quand le
+service la connaît, le temps restant estimé (lecture ciblée : mesuré au fil des
+requêtes ; ffmpeg : taille / débit). Il est remplacé au changement d'étape ou au
+plus toutes les 10 s. Avant l'analyse complète d'`auto`, le résultat obtenu
+jusque-là (zones si la lecture ciblée est possible, sinon les extraits) est
+appliqué tout de suite comme résultat provisoire (toast « provisoire »). À la fin,
+le résultat définitif le remplace sans couper la lecture, avec le délai manuel à
+0 ; s'il est identique au provisoire à 50 ms près sur chaque réplique, la piste
+n'est pas rechargée. Si un autre sous-titre a été choisi entre-temps, le
+définitif est ajouté sans être sélectionné.
 
 En repli audio, `auto` lance l'analyse complète sans passer par les extraits,
 avec le même garde-fou : au-delà de `auto_full_max_bytes`, il fait les extraits
@@ -79,14 +96,23 @@ sien, change de côté. La première qui ne le fait pas arrête la revue.
 l'analyse complète ne tourne pas (mode `samples`, ou `auto` au-delà de
 `auto_full_max_bytes`), chaque fenêtre reçoit son propre décalage (alass sur
 cette fenêtre seule, recherche bornée à `cut_search_max_shift_s`, 2 min par
-défaut, autour du décalage global des extraits). Un ratio de framerate n'est
+défaut, autour du décalage global des extraits). Un décalage de fenêtre n'est
+retenu que s'il bat nettement tous les autres décalages de la plage de recherche
+(contraste) : dans un dialogue dense, un faux décalage met encore la moitié des
+répliques à moins de 750 ms. Un ratio de framerate n'est
 retenu que s'il explique toutes les fenêtres, ou à défaut le plus de fenêtres
 voisines : jamais pour absorber des coupures. Entre deux fenêtres voisines en
 désaccord, un extrait est lu au milieu, et ainsi de suite jusqu'à ce que la
 coupure tienne dans moins de `cut_search_precision_s` (60 s), dans la limite de
 `cut_search_max_bytes` lus (4 Go par défaut). Les répliques de référence des deux
 fenêtres qui encadrent la coupure disent ensuite, une par une, quel décalage
-tient, ce qui place la coupure. Le toast donne le nombre de coupures, leur
+tient, ce qui place la coupure. Une fois les extraits en plus lus, le ratio est
+choisi à nouveau sur toutes les fenêtres : un autre ratio n'est pris que si, mesuré
+par alass fenêtre par fenêtre, il range les fenêtres en moins de zones à décalage
+constant (une dérive 24/23,976 que trois extraits ne distinguent pas de coupures),
+puis la recherche reprend à ce ratio. Des extraits sont aussi lus au début et à la
+fin de la vidéo, hors des extraits de départ, pour voir un générique ou une
+ouverture différents. Le toast donne le nombre de coupures, leur
 position approximative et le nombre d'extraits en plus. Si le budget est
 atteint, il le dit et propose l'analyse complète.
 
@@ -199,7 +225,8 @@ Réglages de lecture : `auto_full_max_bytes` (8 Go), `cut_search_max_bytes`
 (4 Go), `cut_search_precision_s` (60), `cut_search_max_shift_s` (120),
 `index_read` (lecture ciblée, oui), `index_max_requests_per_s` (4),
 `index_max_bytes_per_s` (4 Mo), `index_max_retries` (4), `index_backoff_s` (1),
-`assumed_throughput_bytes_per_s` (30 Mo/s, tant que rien n'est mesuré).
+`assumed_throughput_bytes_per_s` (30 Mo/s, tant que rien n'est mesuré),
+`auto_full_max_targeted_s` (600).
 
 ## Cache et logs
 
@@ -253,6 +280,7 @@ près), le placement des répliques et l'absence de ratio inventé.
 ```
 
 Lecture ciblée : mêmes répliques qu'ffmpeg sur chaque piste texte de `test.mkv`,
+un faux identifiant de bloc dans l'en-tête du cluster sans lecture énorme,
 puis un serveur HTTP local qui se comporte mal exprès (429, 403, Range ignoré,
 réponse trop longue) : nouvelle tentative, refus sans lire le corps, coupure de
 la connexion, plafond de débit, et retour à ffmpeg avec le même résultat.
@@ -295,3 +323,13 @@ référence texte, ou l'écart entre le début des répliques et le début du so
 (fins de silence de ffmpeg `silencedetect`). Repère : des sous-titres calés à la
 main démarrent environ 80 ms avant ce début de son (mesuré sur un épisode avec
 sa piste russe). Cas actuels : les deux tests à l'œil du 8 décembre 2026.
+
+Si le dossier contient aussi `reference-full.srt` (toute la piste de référence,
+gardée après une analyse complète en lecture ciblée), les extraits en plus de la
+correction par zones sont de vrais extraits, comme la lecture ciblée les
+donnerait. Avec `result-full-targeted.srt`, le script compare le résultat à
+l'analyse complète : part des répliques à moins de 750 ms d'une réplique de
+référence, par tranche (`compareRegionsMin` dans `case.json`), et écart réplique
+par réplique. Test 1 (98 Go, FR d'une autre release) : 4 zones (+15,1, +108,7,
++128,3, +141,9 s, ratio 24/23,976) contre +14,7, +108,7, +128,3, +141,9 s en
+complet ciblé, 87 % des répliques à moins de 750 ms contre 88 %.

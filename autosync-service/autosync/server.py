@@ -60,9 +60,21 @@ class Job:
     error: str | None = None
     report: dict | None = None
     created: float = field(default_factory=time.time)
+    eta_until: float | None = None  # estimated end of the current analysis
+    # First result applied while a long full analysis runs (pipeline.Provisional).
+    provisional: dict | None = None
+    provisional_key: str | None = None
 
     def to_dict(self, base_url: str) -> dict:
         data = {"jobId": self.id, "status": self.status, "step": self.step, "stage": self.stage}
+        if self.status == "running" and self.eta_until is not None:
+            data["etaS"] = max(0, round(self.eta_until - time.time()))
+        if self.provisional is not None and self.status == "running":
+            data["provisional"] = {
+                "summary": summary(self.provisional),
+                "srtUrl": f"{base_url}/result/{self.provisional_key}.srt",
+                "report": self.provisional,
+            }
         if self.error:
             data["error"] = self.error
         if self.report is not None:
@@ -270,11 +282,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 job.status = "running"
                 job_log.info("start: mode %s", request.mode)
 
-                def progress(step: str, stage: str | None = None) -> None:
+                def progress(step: str, stage: str | None = None, eta_s: float | None = None) -> None:
                     job.step = step
-                    if stage:
+                    if stage and stage != job.stage:
                         job.stage = stage
-                    job_log.info("step: %s", step)
+                        job.eta_until = None
+                    if eta_s is not None:
+                        job.eta_until = time.time() + eta_s
+                    job_log.info("step: %s%s", step, f" (about {eta_s:.0f} s left)" if eta_s is not None else "")
+
+                def provisional(report: dict, srt: str) -> None:
+                    # Not a cache entry (no .json): only the final result is cached.
+                    key = hashlib.sha256((request.result_key() + ":provisional").encode()).hexdigest()[:32]
+                    (results_dir / f"{key}.srt").write_text(srt, encoding="utf-8", newline="\n")
+                    job.provisional_key, job.provisional = key, report
+                    job_log.info("provisional: %s", summary(report))
 
                 if subtitle_url:
                     progress("Téléchargement du sous-titre")
@@ -286,7 +308,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 workdir = Path(tempfile.mkdtemp(prefix="autosync-"))
                 try:
                     report, srt = await asyncio.to_thread(
-                        run_sync, settings, request, workdir, references_dir, progress)
+                        run_sync, settings, request, workdir, references_dir, progress, provisional)
                 finally:
                     shutil.rmtree(workdir, ignore_errors=True)
                 key = request.result_key()
@@ -362,25 +384,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                    mode=mode, audio=parse_audio(payload), **parse_options(payload))
         sync_request.resolved(settings)
         # Before the download, key on the URL; the real key is set once the bytes are known.
-        provisional_key = sync_request.result_key() if data else hashlib.sha256(
+        first_key = sync_request.result_key() if data else hashlib.sha256(
             (sync_request.reference_key() + sub_url).encode()).hexdigest()[:32]
 
         if data:
-            cached = load_cached(provisional_key)
+            cached = load_cached(first_key)
             if cached:
-                job = Job(id=uuid.uuid4().hex, result_key=provisional_key)
-                finish(job, cached, provisional_key)
+                job = Job(id=uuid.uuid4().hex, result_key=first_key)
+                finish(job, cached, first_key)
                 jobs[job.id] = job
                 return job.to_dict(base_url)
-        if provisional_key in active_by_key and active_by_key[provisional_key] in jobs:
-            return jobs[active_by_key[provisional_key]].to_dict(base_url)
+        if first_key in active_by_key and active_by_key[first_key] in jobs:
+            return jobs[active_by_key[first_key]].to_dict(base_url)
         waiting = sum(1 for j in jobs.values() if j.status in ("queued", "running"))
         if waiting >= settings.max_queued_jobs:
             raise BadRequest("Trop de synchronisations en cours, réessaie plus tard.", 429)
 
-        job = Job(id=uuid.uuid4().hex, result_key=provisional_key, lock_key=provisional_key)
+        job = Job(id=uuid.uuid4().hex, result_key=first_key, lock_key=first_key)
         jobs[job.id] = job
-        active_by_key[provisional_key] = job.id
+        active_by_key[first_key] = job.id
         prune_jobs()
         log.info("job %s queued: mode %s, video %s", job.id[:8], mode, urlsplit(video.url).hostname)
         asyncio.get_running_loop().create_task(execute(job, sync_request, sub_url))

@@ -114,7 +114,7 @@ def replay(settings, folder: Path) -> bool:
             reference = {"kind": "audio", "timeline": wav, "windows": [(0, None, wav)]}
             meta = {"windows": None, "durationMs": duration}
         result, corrected = pipeline._align(settings, request, candidate, reference, meta, workdir,
-                                            lambda step, stage=None: None, case["kind"])
+                                            lambda step, stage=None, eta_s=None: None, case["kind"])
         if case["kind"] == "subtitles-samples" and "cut" in result["issues"]:
             initial = [(s, l, subs.cues_in_range(reference_cues, s, s + l)) for s, l in case["windows"]]
             # With the whole reference track saved (reference-full.srt), extra

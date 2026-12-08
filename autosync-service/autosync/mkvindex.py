@@ -438,7 +438,7 @@ def _parse_block(buf: bytes, number: int) -> tuple[bytes, int | None] | None:
 
 
 def read_cues(reader, index: MkvIndex, track: TrackIndex, start_ms: int | None, end_ms: int | None,
-              coalesce_bytes: int) -> list[subs.Cue]:
+              coalesce_bytes: int, on_read=None) -> list[subs.Cue]:
     """Cues of the track with a start in [start_ms, end_ms) (container time), read block by block."""
     unit_ms = index.scale / 1_000_000
     points = [p for p in track.points
@@ -454,8 +454,10 @@ def read_cues(reader, index: MkvIndex, track: TrackIndex, start_ms: int | None, 
         else:
             reads.append((offset, BLOCK_READ, [(point, offset)]))
     cues = []
-    for first, length, members in reads:
+    for done, (first, length, members) in enumerate(reads, start=1):
         data = reader.read(first, length)
+        if on_read is not None:
+            on_read(done, len(reads))
         for point, offset in members:
             cue = _cue_at(reader, data, offset - first, offset, index, track, point, unit_ms)
             if cue is not None:

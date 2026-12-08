@@ -16,6 +16,7 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
   - `useAlassSync.ts` : hook qui enveloppe les props du menu sous-titres et ajoute `alassSync`.
   - `AlassSync.tsx`, `AlassSync.less` : bouton "Synchro auto (alass)" et sélecteur de mode.
   - `client.ts` : appels au service (`/health`, `/sync`, `/jobs`), lecture du sous-titre candidat.
+  - `srtTiming.ts` : compare les horodatages du résultat définitif à ceux du provisoire (pas de rechargement s'ils sont identiques à 50 ms près).
   - `resolveVideo.ts` : recalcule l'URL réellement lue par le player (stremio-video ne l'expose pas).
   - `settings.ts` : URL du service et mode, dans `localStorage` (clé `autosyncAlass`).
 

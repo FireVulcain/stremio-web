@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
             reference_cache = Path(workdir) / "references"
         try:
             report, srt = run_sync(settings, request, Path(workdir), reference_cache,
-                                   progress=lambda step, stage=None: logging.getLogger("autosync").info("étape : %s", step))
+                                   progress=lambda step, stage=None, eta_s=None: logging.getLogger("autosync").info("étape : %s%s", step, f" (reste environ {eta_s:.0f} s)" if eta_s else ""))
         except SyncError as error:
             print(f"Échec : {error}", file=sys.stderr)
             return 1

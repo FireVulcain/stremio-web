@@ -6,7 +6,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { languages, useToast } from 'stremio/common';
 import { candidateFromTrack, checkHealth, fetchResult, ServiceError, startSync, waitForJob } from './client';
-import type { Job } from './client';
+import type { Job, JobResult } from './client';
+import { sameTimings } from './srtTiming';
 import { resolveVideo } from './resolveVideo';
 import type { StreamLike, StatisticsSelection } from './resolveVideo';
 import { loadSettings, MODE_LABELS, MODE_TITLES, MODES, saveMode } from './settings';
@@ -67,6 +68,24 @@ export type AlassSyncProps = {
     modeTitle: string,
     onClick: () => void,
     onModeChange: () => void,
+};
+
+// useToast declares show only; the provider also returns an id and removes by id.
+type Toasts = {
+    show: (options: { type: string, title: string, message?: string, timeout: number }) => unknown,
+    remove?: (id: unknown) => void,
+};
+
+const TITLE = 'Synchro auto (alass)';
+// The progress toast is replaced when its text changes, at most this often.
+const PROGRESS_REFRESH_MS = 10000;
+
+const resultKey = (result: JobResult, fallback: string) =>
+    /\/result\/([0-9a-f]+)\.srt$/.exec(result.srtUrl)?.[1] ?? fallback;
+
+const remaining = (seconds: number) => {
+    if (seconds < 60) return 'moins d\'1 min';
+    return `environ ${Math.round(seconds / 60)} min`;
 };
 
 const shortLanguage = (lang: string) => {
@@ -147,7 +166,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         if (!source) {
             toast.show({
                 type: 'info',
-                title: 'Synchro auto (alass)',
+                title: TITLE,
                 message: 'Sélectionne d\'abord un sous-titre externe (addon, OpenSubtitles, fichier ou URL).',
                 timeout: 5000,
             });
@@ -158,7 +177,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         if (!target || !candidate) {
             toast.show({
                 type: 'error',
-                title: 'Synchro auto (alass)',
+                title: TITLE,
                 message: !target ? 'Flux non pris en charge.' : 'Impossible de lire ce sous-titre.',
                 timeout: 5000,
             });
@@ -178,56 +197,118 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             const audio = selectedAudio(video.state.audioTracks, video.state.selectedAudioTrackId);
             const started = await startSync(settings.serviceUrl, { video: target, subtitle: candidate, mode, options, audio }, controller.signal);
             setServiceUp(true);
-            // One toast per analysis stage (extraits, extraits élargis, analyse complète).
+            const toasts = toast as unknown as Toasts;
+
+            const addTrack = (key: string, buffer: ArrayBuffer) => {
+                const id = `${TRACK_PREFIX}${key}`;
+                const track: Track = {
+                    id,
+                    url: null,
+                    buffer,
+                    filename: `${key}.srt`,
+                    lang: source.lang,
+                    label: `${shortLanguage(source.lang)} · synchro auto`,
+                    origin: ORIGIN,
+                };
+                sources.current.set(id, source);
+                video.addExtraSubtitlesTracks([track]);
+                return id;
+            };
+
+            // One progress toast at a time, replaced when the step or the time
+            // left changes (at most every PROGRESS_REFRESH_MS, or on a new stage).
+            let progressToast: unknown = null;
             let lastStage: string | null = null;
-            const onStep = (current: string, stage: string | null) => {
-                setStep(current);
-                if (stage && stage !== lastStage) {
-                    const first = lastStage === null;
-                    lastStage = stage;
-                    toast.show({
+            let lastText = '';
+            let lastShown = 0;
+            const showProgress = (text: string, force: boolean) => {
+                const now = Date.now();
+                if (text === lastText || (!force && now - lastShown < PROGRESS_REFRESH_MS)) return;
+                if (progressToast !== null) toasts.remove?.(progressToast);
+                progressToast = toasts.show({ type: 'info', title: TITLE, message: text, timeout: PROGRESS_REFRESH_MS + 5000 });
+                lastText = text;
+                lastShown = now;
+            };
+            const clearProgress = () => {
+                if (progressToast !== null) toasts.remove?.(progressToast);
+                progressToast = null;
+            };
+
+            let provisional: { id: string, buffer: ArrayBuffer } | null = null;
+            let provisionalLoading = false;
+            const applyProvisional = async (result: JobResult) => {
+                provisionalLoading = true;
+                try {
+                    const buffer = await fetchResult(result.srtUrl, controller.signal);
+                    if (controller.signal.aborted) return;
+                    const id = addTrack(resultKey(result, `${started.jobId}p`), buffer);
+                    provisional = { id, buffer };
+                    pendingSelection.current = id;
+                    clearProgress();
+                    toasts.show({
                         type: 'info',
-                        title: 'Synchro auto (alass)',
-                        message: `${first ? 'Étape' : 'Étape suivante'} : ${current.split(' : ')[0]}`,
-                        timeout: 4000,
+                        title: 'Sous-titres synchronisés (provisoire)',
+                        message: [result.summary, ...result.report.warnings].join('\n'),
+                        timeout: 8000,
                     });
+                } catch (error) {
+                    // The final result will come anyway: a failed provisional load is not fatal.
+                    if (!controller.signal.aborted) console.warn('alass: provisional result not loaded', error);
                 }
             };
-            const job: Job = await waitForJob(settings.serviceUrl, started, onStep, controller.signal);
+
+            const onUpdate = (current: Job) => {
+                const stepName = current.step.split(' : ')[0];
+                const eta = typeof current.etaS === 'number' ? ` · reste ${remaining(current.etaS)}` : '';
+                setStep(`${current.step}${eta}`);
+                const newStage = Boolean(current.stage) && current.stage !== lastStage;
+                if (newStage) lastStage = current.stage ?? null;
+                if (current.status === 'running' && (newStage || eta)) {
+                    showProgress(`${provisional ? 'Analyse complète en cours' : 'Étape'} : ${stepName}${eta}`, newStage);
+                }
+                if (current.provisional && !provisional && !provisionalLoading) {
+                    applyProvisional(current.provisional);
+                }
+            };
+            const job: Job = await waitForJob(settings.serviceUrl, started, onUpdate, controller.signal);
+            clearProgress();
             if (controller.signal.aborted || !job.result) return;
 
-            const key = /\/result\/([0-9a-f]+)\.srt$/.exec(job.result.srtUrl)?.[1] ?? job.jobId;
-            const id = `${TRACK_PREFIX}${key}`;
             const buffer = await fetchResult(job.result.srtUrl, controller.signal);
             if (controller.signal.aborted) return;
-            const track: Track = {
-                id,
-                url: null,
-                buffer,
-                filename: `${key}.srt`,
-                lang: source.lang,
-                label: `${shortLanguage(source.lang)} · synchro auto`,
-                origin: ORIGIN,
-            };
-            sources.current.set(id, source);
-            pendingSelection.current = id;
-            video.addExtraSubtitlesTracks([track]);
+            const { warnings, cached } = job.result.report;
+            const temp = provisional as { id: string, buffer: ArrayBuffer } | null;
+            if (temp && sameTimings(temp.buffer, buffer)) {
+                // Same cues to a few ms: the provisional track stays, no reload.
+                toasts.show({
+                    type: warnings.length > 0 ? 'info' : 'success',
+                    title: 'Sous-titres synchronisés (définitif, identique au provisoire)',
+                    message: [job.result.summary, ...warnings].join('\n'),
+                    timeout: warnings.length > 0 ? 10000 : 6000,
+                });
+            } else {
+                const id = addTrack(resultKey(job.result, job.jobId), buffer);
+                // Follow the user: replace the provisional track only if it is still the one shown.
+                const shown = menuPropsRef.current.selectedExtraSubtitlesTrackId;
+                if (!temp || shown === temp.id || pendingSelection.current === temp.id) {
+                    pendingSelection.current = id;
+                }
+                toasts.show({
+                    type: warnings.length > 0 ? 'info' : 'success',
+                    title: temp ? 'Sous-titres synchronisés (définitif)' : cached ? 'Sous-titres synchronisés (cache)' : 'Sous-titres synchronisés',
+                    message: [job.result.summary, ...warnings].join('\n'),
+                    timeout: warnings.length > 0 ? 10000 : 6000,
+                });
+            }
             setState('done');
             setStep(null);
-            const { warnings, cached } = job.result.report;
-            toast.show({
-                type: warnings.length > 0 ? 'info' : 'success',
-                title: cached ? 'Sous-titres synchronisés (cache)' : 'Sous-titres synchronisés',
-                message: [job.result.summary, ...warnings].join('\n'),
-                timeout: warnings.length > 0 ? 10000 : 6000,
-            });
         } catch (error) {
             if (controller.signal.aborted) return;
             const message = error instanceof ServiceError ? error.message : 'Erreur inattendue.';
             if (message.includes('injoignable')) setServiceUp(false);
             setState('error');
             setStep(null);
-            toast.show({ type: 'error', title: 'Synchro auto (alass)', message, timeout: 8000 });
+            toast.show({ type: 'error', title: TITLE, message, timeout: 8000 });
         } finally {
             if (abortRef.current === controller) abortRef.current = null;
         }
@@ -241,7 +322,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 if (up) run();
                 else toast.show({
                     type: 'error',
-                    title: 'Synchro auto (alass)',
+                    title: TITLE,
                     message: `Service injoignable sur ${settings.serviceUrl}. Lance-le puis réessaie.`,
                     timeout: 8000,
                 });

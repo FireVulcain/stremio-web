@@ -106,9 +106,13 @@ def _hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:32]
 
 
-# progress(step, stage=None): step is shown to the user; stage names the current
-# analysis ("samples-2", "samples-4", "window", "full") when it changes.
+# progress(step, stage=None, eta_s=None): step is shown to the user; stage names
+# the current analysis ("samples-2", "samples-4", "window", "zones", "full") when
+# it changes; eta_s is the estimated time left for that analysis, when known.
 Progress = Callable[..., None]
+# provisional(report, srt): a first result to apply while a long full analysis
+# runs; the final result replaces it.
+Provisional = Callable[[dict, str], None]
 
 
 def _plan_windows(mode: str, duration_ms: int | None, request: SyncRequest) -> list[tuple[int, int]] | None:
@@ -205,12 +209,12 @@ def _indexed(settings: Settings, request: SyncRequest, track: media.SubtitleTrac
 
 
 def _index_read(settings: Settings, request: SyncRequest, indexed, start_ms: int | None,
-                end_ms: int | None) -> tuple[list[subs.Cue], media.ReadStats] | None:
+                end_ms: int | None, on_read=None) -> tuple[list[subs.Cue], media.ReadStats] | None:
     """Cues in [start_ms, end_ms) of container time through the index, or None if the server refuses."""
     reader, index, entry = indexed
     before = (reader.counters.bytes, reader.counters.requests)
     try:
-        cues = mkvindex.read_cues(reader, index, entry, start_ms, end_ms, settings.index_coalesce_bytes)
+        cues = mkvindex.read_cues(reader, index, entry, start_ms, end_ms, settings.index_coalesce_bytes, on_read)
     except (mkvindex.ReadRefused, OSError, ValueError) as error:
         request.index_state["disabled"] = f"{type(error).__name__}: {error}"
         log.info("targeted read refused, back to ffmpeg: %s", request.index_state["disabled"])
@@ -282,13 +286,29 @@ def _extract_reference(settings: Settings, request: SyncRequest, probe: media.Pr
         decision = _full_read_decision(settings, request, probe, indexed)
         request.index_state["fullRead"] = decision
         if decision["method"] == "targeted":
-            progress(f"{label} : lecture ciblée de la piste ({decision['blocks']} blocs)")
-            result = _index_read(settings, request, indexed, None, None)
+            step = f"{label} : lecture ciblée de la piste ({decision['blocks']} blocs)"
+            progress(step, eta_s=decision["targetedS"])
+            started = time.monotonic()
+            last = [started]
+
+            def on_read(done: int, total: int) -> None:
+                now = time.monotonic()
+                if now - last[0] >= 2 or done == total:
+                    last[0] = now
+                    progress(step, eta_s=round((now - started) / done * (total - done)))
+
+            result = _index_read(settings, request, indexed, None, None, on_read)
             if result is not None:
                 return _to_player_time(result[0], probe.start_ms), [result[1]]
             decision["fallback"] = request.index_state.get("disabled")
             progress(f"{label} : extraction de la piste de référence")
         output = workdir / "reference_full.srt"
+        measured = request.index_state.get("throughput") or []
+        if decision.get("completeS"):
+            progress(f"{label} : extraction de la piste de référence", eta_s=decision["completeS"])
+        elif measured and probe.size_bytes:
+            rate = sum(b for b, _ in measured) / sum(t for _, t in measured)
+            progress(f"{label} : extraction de la piste de référence", eta_s=round(probe.size_bytes / rate))
         stats = _timed_extract(settings, request, track, output, None, None, probe.start_ms, video.allow_file)
         return _to_player_time(subs.load_srt(output), probe.start_ms), [stats]
 
@@ -610,7 +630,7 @@ def _zones_stage(settings: Settings, request: SyncRequest, candidate: list[subs.
         folder = zone_dir / f"extra_{count[0]}"
         folder.mkdir(exist_ok=True)
         cues, reads = _extract_reference(settings, request, probe, track, [(start_ms, length_ms)], folder,
-                                         lambda step, stage=None: None, label)
+                                         lambda step, stage=None, eta_s=None: None, label)
         return cues, sum(stats.bytes for stats in reads)
 
     window_ms = round((request.sample_minutes or request.sample_minutes_steps[0]) * 60_000)
@@ -676,20 +696,23 @@ def _size(size_bytes: int | None) -> str:
 
 
 def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_cache: Path,
-             progress: Progress = lambda step, stage=None: None) -> tuple[dict, str]:
+             progress: Progress = lambda step, stage=None, eta_s=None: None,
+             provisional: Provisional | None = None) -> tuple[dict, str]:
     """Run one synchronization. Returns (report, corrected SRT text).
 
     auto: samples first (short windows, widened when needed), then the whole
     file when a cut shows up or the samples are not trustworthy, unless the
-    file is larger than auto_full_max_bytes. samples: the same without the
-    last step. window and full: one analysis.
+    file is larger than auto_full_max_bytes and its reference track cannot be
+    read through the index within auto_full_max_targeted_s. Before a full
+    analysis, auto hands the result so far to `provisional`. samples: the same
+    without the last step. window and full: one analysis.
     """
     request.resolved(settings)
     started = time.monotonic()
     reference_cache.mkdir(parents=True, exist_ok=True)
     request.index_state["cache_dir"] = reference_cache
     try:
-        return _run_sync(settings, request, workdir, reference_cache, progress, started)
+        return _run_sync(settings, request, workdir, reference_cache, progress, started, provisional)
     finally:
         reader = request.index_state.get("reader")
         if reader is not None:
@@ -697,7 +720,7 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
 
 
 def _run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_cache: Path,
-              progress: Progress, started: float) -> tuple[dict, str]:
+              progress: Progress, started: float, provisional: Provisional | None) -> tuple[dict, str]:
 
     progress("Lecture du sous-titre")
     candidate = _prepare_candidate(settings, request, workdir)
@@ -747,52 +770,115 @@ def _run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference
 
     warnings: list[str] = []
     last = stages[-1]
-    zones_done = False
-    full_allowed = request.mode == "auto" and not (meta.get("sizeBytes") or 0) > request.auto_full_max_bytes
+    auto_full = None
+    if request.mode == "auto" and last["issues"] and last["name"] != "full" and not audio_full_skipped:
+        auto_full = _auto_full_plan(settings, request, meta, reference_cache)
+    run_full = auto_full is not None and auto_full["run"]
+    # Zones: as the result when there is no full analysis, and as the provisional
+    # result before a full analysis read through the index (a few KiB per window).
     if (last["name"].startswith("samples") and "cut" in last["issues"] and meta.get("method") == "subtitles"
-            and not full_allowed):
+            and (not run_full or auto_full.get("by") == "time")):
         zone_stage, zone_corrected = _zones_stage(settings, stage_request, candidate, reference, meta, workdir,
                                                   progress)
         if zone_stage is not None:
             stages.append(zone_stage)
             best = (zone_stage, zone_corrected, meta)
-            zones_done = True
-            if zone_stage["budgetExhausted"]:
-                warnings.append(f"Coupures localisées à quelques minutes près seulement (budget de lecture de "
-                                f"{_size(settings.cut_search_max_bytes)} atteint) : l'analyse complète est plus sûre "
-                                f"(environ {_size(meta.get('sizeBytes'))} à lire).")
-            elif "cutImprecise" in zone_stage["issues"]:
-                # Not the budget: some intervals have no usable cue (music, silence) to place the cut.
-                warnings.append("Certaines coupures localisées à quelques minutes près seulement (passages sans "
-                                "répliques exploitables) : l'analyse complète est plus sûre "
-                                f"(environ {_size(meta.get('sizeBytes'))} à lire).")
-    if zones_done:
-        pass
-    elif audio_full_skipped:
+            if not run_full:
+                advice = _full_advice(auto_full, meta)
+                if zone_stage["budgetExhausted"]:
+                    warnings.append(f"Coupures localisées à quelques minutes près seulement (budget de lecture de "
+                                    f"{_size(settings.cut_search_max_bytes)} atteint) : l'analyse complète est plus "
+                                    f"sûre ({advice}).")
+                elif "cutImprecise" in zone_stage["issues"]:
+                    # Not the budget: some intervals have no usable cue (music, silence) to place the cut.
+                    warnings.append("Certaines coupures localisées à quelques minutes près seulement (passages sans "
+                                    f"répliques exploitables) : l'analyse complète est plus sûre ({advice}).")
+    zones_done = best is not None and best[0]["name"] == "zones"
+    if audio_full_skipped:
         warnings.append("Repli audio : les extraits sont peu fiables, analyse complète conseillée "
                         f"(mode Complet, environ {_size(audio_full_skipped)} à lire).")
-    elif request.mode == "auto" and last["issues"] and last["name"] != "full":
-        size_bytes = meta.get("sizeBytes")
+    elif run_full:
         reason = "coupure probable" if "cut" in last["issues"] else "confiance faible sur les extraits"
-        if size_bytes and size_bytes > request.auto_full_max_bytes:
-            warnings.append(f"{reason[0].upper()}{reason[1:]} : analyse complète conseillée "
-                            f"(mode Complet, environ {_size(size_bytes)} à lire).")
-            log.info("auto: full analysis skipped, %s > %s bytes", size_bytes, request.auto_full_max_bytes)
-        else:
-            full_request = dataclasses.replace(request, mode="full")
-            label = f"Analyse complète ({reason})"
-            progress(label, stage="full")
-            stage_dir = workdir / "full"
-            stage_dir.mkdir(exist_ok=True)
-            reference, meta, read = _reference(settings, full_request, stage_dir, reference_cache, progress, label)
-            result, corrected = _align(settings, full_request, candidate, reference, meta, stage_dir, progress, label)
-            stages.append({"name": "full", "label": label, "read": read, **result})
-            if corrected:
-                best = (stages[-1], corrected, meta)
+        label = f"Analyse complète ({reason})"
+        if provisional is not None and best is not None:
+            eta = auto_full.get("estimateS")
+            note = f"Résultat provisoire : analyse complète en cours{f' (environ {_duration(eta)})' if eta else ''}."
+            temp_report, temp_srt = _make_report(request, best, stages, [note], started, audio_full_skipped)
+            temp_report["provisional"] = True
+            log.info("provisional result: %s", summary(temp_report))
+            provisional(temp_report, temp_srt)
+        full_request = dataclasses.replace(request, mode="full")
+        progress(label, stage="full", eta_s=auto_full.get("estimateS"))
+        stage_dir = workdir / "full"
+        stage_dir.mkdir(exist_ok=True)
+        reference, meta, read = _reference(settings, full_request, stage_dir, reference_cache, progress, label)
+        result, corrected = _align(settings, full_request, candidate, reference, meta, stage_dir, progress, label)
+        stages.append({"name": "full", "label": label, "read": read, **result})
+        if corrected:
+            best = (stages[-1], corrected, meta)
+    elif auto_full is not None and not zones_done:
+        reason = "coupure probable" if "cut" in last["issues"] else "confiance faible sur les extraits"
+        warnings.append(f"{reason[0].upper()}{reason[1:]} : analyse complète conseillée "
+                        f"(mode Complet, {_full_advice(auto_full, meta)}).")
+        log.info("auto: full analysis skipped: %s", auto_full)
 
     if best is None:
         raise SyncError("La piste de référence contient trop peu de répliques dans les fenêtres analysées.")
+    report, srt = _make_report(request, best, stages, warnings, started, audio_full_skipped)
+    report["autoFull"] = auto_full
+    log.info("result: %s", json.dumps({k: report[k] for k in ("mode", "stage", "correction", "warnings")},
+                                      ensure_ascii=False))
+    return report, srt
+
+
+def _auto_full_plan(settings: Settings, request: SyncRequest, meta: dict, reference_cache: Path) -> dict:
+    """Whether auto goes on to the full analysis, and why.
+
+    Under auto_full_max_bytes, always (as before). Over it, a reference track
+    indexed in the Cues of a remote file is read block by block: the time, not
+    the size, then decides, against auto_full_max_targeted_s. Torrents (local
+    streaming server) keep the size rule: each targeted read fetches whole pieces.
+    """
+    full_request = dataclasses.replace(request, mode="full")
+    if (reference_cache / f"{full_request.reference_key()}.srt").is_file():
+        return {"run": True, "by": "cache"}
+    size = meta.get("sizeBytes") or 0
+    if size <= request.auto_full_max_bytes:
+        return {"run": True, "by": "size", "sizeBytes": size}
+    plan = {"run": False, "by": "size", "sizeBytes": size, "maxBytes": request.auto_full_max_bytes}
+    if meta.get("method") != "subtitles" or _is_local(request.video.url):
+        return plan
+    probe = media.probe(settings, request.video.url, request.video.allow_file)
+    track = media.choose_reference_track(probe.subtitles, request.exclude_reference_languages)
+    indexed = _indexed(settings, request, track) if track is not None else None
+    if indexed is None:
+        return plan
+    decision = _full_read_decision(settings, request, probe, indexed)
+    if decision["method"] != "targeted":
+        return plan
+    plan.update(by="time", estimateS=decision["targetedS"], maxS=settings.auto_full_max_targeted_s,
+                run=decision["targetedS"] < settings.auto_full_max_targeted_s)
+    log.info("auto: targeted full read estimated at %.0f s (limit %d s): %s", decision["targetedS"],
+             settings.auto_full_max_targeted_s, "run" if plan["run"] else "skip")
+    return plan
+
+
+def _duration(seconds: float) -> str:
+    minutes = round(seconds / 60)
+    return f"{minutes} min" if minutes >= 1 else f"{round(seconds)} s"
+
+
+def _full_advice(auto_full: dict | None, meta: dict) -> str:
+    """How long the full analysis would take, for the toast."""
+    if auto_full and auto_full.get("by") == "time":
+        return f"environ {_duration(auto_full['estimateS'])} en lecture ciblée"
+    return f"environ {_size(meta.get('sizeBytes'))} à lire"
+
+
+def _make_report(request: SyncRequest, best: tuple[dict, list[subs.Cue], dict], stages: list[dict],
+                 warnings: list[str], started: float, audio_full_skipped: int | None) -> tuple[dict, str]:
     final, corrected, meta = best
+    warnings = list(warnings)
     issues = final["issues"]
     # A framerate ratio is announced only if it explains the windows.
     ratio_trusted = final["name"] in ("full", "zones") or "cut" not in issues
@@ -805,7 +891,6 @@ def _run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference
         warnings.append("Repli audio : résultat peu fiable dans ce mode, préfère l'analyse complète.")
     if "lowMatch" in issues and not any("confiance" in w for w in warnings):
         warnings.append("Correspondance faible sur une partie de la vidéo : résultat à vérifier.")
-
     report = {
         "version": VERSION,
         "mode": request.mode,
@@ -829,8 +914,6 @@ def _run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference
         "indexRead": _index_report(request),
         "elapsedS": round(time.monotonic() - started, 2),
     }
-    log.info("result: %s", json.dumps({k: report[k] for k in ("mode", "stage", "correction", "warnings")},
-                                      ensure_ascii=False))
     return report, subs.write_srt(corrected)
 
 

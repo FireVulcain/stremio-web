@@ -37,21 +37,29 @@ export type SyncReport = {
     },
     warnings: string[],
     cached?: boolean,
+    // A first result applied while a long full analysis runs.
+    provisional?: boolean,
     elapsedS: number,
+};
+
+export type JobResult = {
+    summary: string,
+    srtUrl: string,
+    report: SyncReport,
 };
 
 export type Job = {
     jobId: string,
     status: 'queued' | 'running' | 'done' | 'error',
     step: string,
-    // Current analysis: samples-2, samples-4, window or full.
+    // Current analysis: samples-2, samples-4, window, zones or full.
     stage?: string | null,
+    // Estimated seconds left for the current analysis, when the service knows.
+    etaS?: number,
     error?: string,
-    result?: {
-        summary: string,
-        srtUrl: string,
-        report: SyncReport,
-    },
+    // Result so far, while the full analysis runs (auto mode).
+    provisional?: JobResult,
+    result?: JobResult,
 };
 
 export class ServiceError extends Error {}
@@ -117,11 +125,11 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
     }, { once: true });
 });
 
-export const waitForJob = async (base: string, job: Job, onStep: (step: string, stage: string | null) => void, signal?: AbortSignal): Promise<Job> => {
+export const waitForJob = async (base: string, job: Job, onUpdate: (job: Job) => void, signal?: AbortSignal): Promise<Job> => {
     const deadline = Date.now() + JOB_TIMEOUT_MS;
     let current = job;
     while (current.status === 'queued' || current.status === 'running') {
-        onStep(current.step, current.stage ?? null);
+        onUpdate(current);
         if (Date.now() > deadline) {
             throw new ServiceError('La synchro prend trop de temps.');
         }
