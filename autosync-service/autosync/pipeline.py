@@ -757,9 +757,14 @@ def _run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference
             stages.append(zone_stage)
             best = (zone_stage, zone_corrected, meta)
             zones_done = True
-            if zone_stage["budgetExhausted"] or zone_stage["issues"]:
+            if zone_stage["budgetExhausted"]:
                 warnings.append(f"Coupures localisées à quelques minutes près seulement (budget de lecture de "
                                 f"{_size(settings.cut_search_max_bytes)} atteint) : l'analyse complète est plus sûre "
+                                f"(environ {_size(meta.get('sizeBytes'))} à lire).")
+            elif "cutImprecise" in zone_stage["issues"]:
+                # Not the budget: some intervals have no usable cue (music, silence) to place the cut.
+                warnings.append("Certaines coupures localisées à quelques minutes près seulement (passages sans "
+                                "répliques exploitables) : l'analyse complète est plus sûre "
                                 f"(environ {_size(meta.get('sizeBytes'))} à lire).")
     if zones_done:
         pass
