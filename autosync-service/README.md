@@ -82,8 +82,13 @@ ne sait pas retirer une piste, et ignore une piste dont l'id existe déjà (pas 
 remplacement) : l'UI masque donc dans le menu les entrées « synchro auto »
 remplacées par une plus récente, pour garder une seule entrée par sous-titre
 d'origine (« FR · synchro auto (partiel N) » pendant le calcul, « FR · synchro
-auto » à la fin). Si un autre sous-titre a été choisi entre-temps, le résultat
-est ajouté sans être sélectionné.
+auto » à la fin). Le final remplace toujours le partiel, même à horodatages
+identiques, et un partiel qui arrive après la fin du job est ignoré. Seul un
+sous-titre choisi à la main dans le menu entre-temps empêche la sélection : le
+résultat est alors ajouté sans être sélectionné (toast qui le dit). Un partiel
+calculé avant la décision sur le framerate n'a pas encore le ratio : juste
+autour de la position, il dérive ensuite (environ 2,7 s à 45 min pour
+24/23,976) jusqu'à l'arrivée du final.
 
 Garde-fou de l'analyse complète :
 - fichier de moins de `auto_full_max_bytes` (8 Go par défaut) : analyse complète ;
@@ -172,7 +177,8 @@ Mo) par seconde, pause sur 429, 500, 502, 503 et 504 (`Retry-After` respecté,
 sinon attente exponentielle depuis `index_backoff_s`), de même sur erreur ou
 coupure, puis retour à ffmpeg si le serveur refuse (statut 403, Range ignoré,
 erreurs répétées). Lecture bloc par bloc (index sans durées) : au plus
-`index_max_requests_per_job` requêtes par job (4000, index compris) ; au-delà, le
+`index_max_requests_per_job` requêtes par job (1000, index compris, soit au plus
+environ 4 min à 4 requêtes par seconde) ; au-delà, le
 calage progressif s'arrête avec ce qu'il a lu (problème « budget », sans passer
 à ffmpeg) et une analyse complète prend ffmpeg. Les blocs lus sont gardés dans
 le cache (`data/references/*.blocks.json`, par vidéo et piste) : une autre
@@ -208,6 +214,13 @@ powershell -ExecutionPolicy Bypass -File autosync-service\scripts\run.ps1
 `install.ps1` crée `.venv`, installe les dépendances Python et télécharge alass
 v2.0.0 (empreinte SHA-256 vérifiée) dans `bin/`. ffmpeg et ffprobe doivent être
 dans le PATH (`winget install Gyan.FFmpeg`).
+
+Une seule instance à la fois : au démarrage, le service prend un verrou exclusif
+sur `data/service.lock` (qui contient son PID). Si une autre instance le tient
+déjà, il l'écrit dans le log et s'arrête avec le code 3, sans ouvrir de port.
+Avec le venv sous Windows, `.venv\Scripts\python.exe` lance l'interpréteur de
+base en processus enfant : deux processus `python -m autosync.server` pour une
+seule instance, c'est normal (seul l'enfant écoute).
 
 ## Ligne de commande
 
@@ -282,7 +295,7 @@ Réglages de lecture : `auto_full_max_bytes` (8 Go), `cut_search_max_bytes`
 `index_max_bytes_per_s` (4 Mo), `index_max_retries` (4), `index_backoff_s` (1),
 `assumed_throughput_bytes_per_s` (30 Mo/s, tant que rien n'est mesuré),
 `auto_full_max_targeted_s` (600), `index_timings_only` (oui),
-`index_max_requests_per_job` (4000).
+`index_max_requests_per_job` (1000).
 
 Calage progressif : `progressive_window_s` (60), `progressive_spacing_s` (360),
 `first_max_shift_s` (600), `interim_horizon_s` (600),

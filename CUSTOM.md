@@ -11,9 +11,11 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 
 - `CUSTOM.md`
 - `.github/workflows/autosync-release.yml` : rebase quotidien, build et release `latest`.
+- `tests/autosyncSession.test.js` : partiel puis final (voir `syncSession.ts`).
 - `autosync-service/` : service Python local (ffmpeg + alass). Voir son README.
 - `src/custom/autosync/` : UI et client web.
-  - `useAlassSync.ts` : hook qui enveloppe les props du menu sous-titres et ajoute `alassSync`. Il envoie la position de lecture au service (au départ, à chaque saut, toutes les 15 s) et applique les résultats intermédiaires du calage progressif (« partiel N ») si le final n'est pas prêt après `interimDelayMs` (3 s), et masque dans le menu les entrées « synchro auto » remplacées par une plus récente (une par sous-titre d'origine).
+  - `useAlassSync.ts` : hook qui enveloppe les props du menu sous-titres et ajoute `alassSync`. Il envoie la position de lecture au service (au départ, à chaque saut, toutes les 15 s) et applique les résultats intermédiaires du calage progressif (« partiel N ») si le final n'est pas prêt après `interimDelayMs` (3 s), et masque dans le menu les entrées « synchro auto » remplacées par une plus récente (une par sous-titre d'origine). Il enveloppe aussi `onExtraSubtitlesTrackSelected` et `onSubtitlesTrackSelected` pour repérer les choix faits à la main dans le menu : seuls ceux-là empêchent la sélection du résultat.
+  - `syncSession.ts` : la logique, sans React, de ce qui est ajouté, sélectionné et listé (le final remplace toujours le partiel, un partiel arrivé après la fin du job est ignoré). Testée par `tests/autosyncSession.test.js` (le test transpile le TypeScript avec le `typescript` du projet, sans config jest).
   - `AlassSync.tsx`, `AlassSync.less` : bouton "Synchro auto (alass)" et sélecteur de mode.
   - `client.ts` : appels au service (`/health` avec contrôle de `apiVersion`, `/sync`, `/jobs`, `/jobs/<id>/position`), lecture du sous-titre candidat.
   - `srtTiming.ts` : compare les horodatages de chaque nouveau résultat à ceux du dernier appliqué (pas de rechargement s'ils sont identiques à 50 ms près).

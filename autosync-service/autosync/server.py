@@ -20,6 +20,7 @@ import io
 import ipaddress
 import json
 import logging
+import os
 import re
 import shutil
 import tempfile
@@ -477,11 +478,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     return app
 
 
+# Exit code when another instance already runs (it holds data/service.lock).
+ALREADY_RUNNING = 3
+# Byte locked in the lock file, away from the PID written at its start (on
+# Windows a locked byte cannot be read by another process).
+_LOCK_OFFSET = 1 << 20
+_instance_lock = None
+
+
+def acquire_instance_lock(path: Path):
+    """Exclusive lock on `path`, held as long as the returned file stays open.
+
+    Returns (file, None), or (None, pid of the holder as written in the file)
+    when another instance holds it. The lock goes with the process, so a crash
+    never leaves a stale one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT), "r+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(_LOCK_OFFSET)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.seek(0)
+        holder = handle.read(32).decode("ascii", "replace").split("\n")[0].strip()
+        handle.close()
+        return None, holder or "?"
+    handle.seek(0)
+    handle.write(f"{os.getpid()}\n".encode("ascii").ljust(32))
+    handle.flush()
+    return handle, None
+
+
 def main() -> None:
     import uvicorn
 
+    global _instance_lock
     settings = load_settings()
     setup_logging(settings)
+    _instance_lock, holder = acquire_instance_lock(settings.data_path / "service.lock")
+    if _instance_lock is None:
+        log.error("another instance is already running (pid %s, %s): not started", holder,
+                  settings.data_path / "service.lock")
+        raise SystemExit(ALREADY_RUNNING)
     missing = settings.check_binaries()
     if missing:
         log.error("missing binaries: %s", ", ".join(missing))

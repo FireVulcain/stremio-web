@@ -1,13 +1,15 @@
 // Fork addition: subtitle sync with the local alass service. See CUSTOM.md.
 //
-// Wraps the subtitles menu props: adds `alassSync` (rendered by AlassSync) and
-// leaves every upstream prop untouched.
+// Wraps the subtitles menu props: adds `alassSync` (rendered by AlassSync),
+// lists one synced entry per original track, and notes the tracks the user
+// picks in the menu (a manual choice is the only thing that stops a sync from
+// selecting its result). Every other upstream prop is left untouched.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { languages, useToast } from 'stremio/common';
 import { candidateFromTrack, checkHealth, fetchResult, sendPosition, SERVICE_API_VERSION, ServiceError, startSync, waitForJob } from './client';
 import type { Health, InterimResult, Job, JobResult, PlayerPosition } from './client';
-import { sameTimings } from './srtTiming';
+import { SyncedTracks, SyncRun } from './syncSession';
 import { resolveVideo } from './resolveVideo';
 import type { StreamLike, StatisticsSelection } from './resolveVideo';
 import { loadSettings, MODE_LABELS, MODE_TITLES, MODES, saveMode } from './settings';
@@ -39,6 +41,8 @@ type MenuProps = {
     selectedExtraSubtitlesTrackId: string | null,
     onExtraSubtitlesTrackSelected: (track: Track | null) => void,
     onExtraSubtitlesDelayChanged: (delay: number) => void,
+    // Embedded tracks: picking one is a manual choice too.
+    onSubtitlesTrackSelected?: (track: unknown) => void,
 };
 
 type Args<P extends MenuProps> = {
@@ -129,13 +133,12 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
     const [incompatible, setIncompatible] = useState<number | null | undefined>(undefined);
     const warnedIncompatible = useRef(false);
     const abortRef = useRef<AbortController | null>(null);
-    // Synced track id to the track it was made from, to re-sync from the original.
-    const sources = useRef(new Map<string, Track>());
-    // Original track id to its latest synced track: older synced tracks of the
-    // same original are hidden from the menu (stremio-video cannot remove a
-    // track, and a track with an id it already has is ignored, not replaced).
-    const latest = useRef(new Map<string, string>());
-    const [latestVersion, setLatestVersion] = useState(0);
+    // Synced tracks of this video: the original each one was made from (to
+    // re-sync from the original) and which ones the menu lists.
+    const synced = useRef(new SyncedTracks<Track>());
+    const [syncedVersion, setSyncedVersion] = useState(0);
+    // The latest run, told about the tracks the user picks in the menu.
+    const activeRun = useRef<SyncRun | null>(null);
     const pendingSelection = useRef<string | null>(null);
     const menuPropsRef = useRef(menuProps);
     menuPropsRef.current = menuProps;
@@ -179,9 +182,9 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
     useEffect(() => {
         abortRef.current?.abort();
         abortRef.current = null;
-        sources.current.clear();
-        latest.current.clear();
-        setLatestVersion((version) => version + 1);
+        synced.current.clear();
+        setSyncedVersion((version) => version + 1);
+        activeRun.current = null;
         pendingSelection.current = null;
         setState('idle');
         setStep(null);
@@ -206,7 +209,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
     const run = useCallback(async () => {
         const props = menuPropsRef.current;
         const selected = props.extraSubtitlesTracks.find((track) => track.id === props.selectedExtraSubtitlesTrackId);
-        const source = selected ? sources.current.get(selected.id) ?? selected : null;
+        const source = selected ? synced.current.sourceOf(selected.id) ?? selected : null;
         if (!source) {
             toast.show({
                 type: 'info',
@@ -231,6 +234,8 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         abortRef.current?.abort();
         const controller = new AbortController();
         abortRef.current = controller;
+        const session = new SyncRun();
+        activeRun.current = session;
         setState('syncing');
         setStep('Envoi au service');
         try {
@@ -260,10 +265,9 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                     label: `${shortLanguage(source.lang)} · synchro auto${step ? ` (partiel ${step})` : ''}`,
                     origin: ORIGIN,
                 };
-                sources.current.set(id, source);
+                synced.current.add(id, source);
                 video.addExtraSubtitlesTracks([track]);
-                latest.current.set(source.id, id);
-                setLatestVersion((version) => version + 1);
+                setSyncedVersion((version) => version + 1);
                 return id;
             };
 
@@ -286,39 +290,28 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 progressToast = null;
             };
 
-            // Results of this run applied so far: the last one shown, and every id
-            // (to follow the user: a track they picked themselves is never replaced).
-            let applied: { id: string, buffer: ArrayBuffer } | null = null;
-            const runTracks = new Set<string>();
+            // What the run adds and selects is decided by `session` (syncSession.ts):
+            // a partial result that arrives after the end of the job is dropped, the
+            // final one always replaces a partial, and only a track the user picked
+            // in the menu stops the selection.
             let interimSeq = 0;
-            let interimCount = 0;
             let interimLoading = false;
-            const following = () => {
-                const shown = menuPropsRef.current.selectedExtraSubtitlesTrackId;
-                return shown === null || shown === selected?.id || runTracks.has(shown) ||
-                    (pendingSelection.current !== null && runTracks.has(pendingSelection.current));
-            };
-            // Adds the result unless its timings match the last one to 50 ms; selects
-            // it if the user still shows this run's track. True when it was added.
-            const apply = (key: string, buffer: ArrayBuffer, step?: number) => {
-                if (applied && sameTimings(applied.buffer, buffer)) return false;
-                const follow = following();
-                const id = addTrack(key, buffer, step);
-                runTracks.add(id);
-                applied = { id, buffer };
-                if (follow) pendingSelection.current = id;
+            // True when the result was added.
+            const apply = (key: string, buffer: ArrayBuffer, final: boolean) => {
+                const offer = session.offer(`${TRACK_PREFIX}${key}`, buffer, final);
+                if (!offer) return false;
+                const id = addTrack(key, buffer, offer.step);
+                if (offer.select) pendingSelection.current = id;
                 return true;
             };
             const applyInterim = async (result: InterimResult) => {
                 interimLoading = true;
                 try {
                     const buffer = await fetchResult(result.srtUrl, controller.signal);
-                    if (controller.signal.aborted) return;
+                    if (controller.signal.aborted || session.finished) return;
                     interimSeq = result.seq;
                     const title = INTERIM_TITLES[result.reason];
-                    if (apply(resultKey(result, `${started.jobId}i${result.seq}`), buffer, interimCount + 1)) {
-                        interimCount += 1;
-                    }
+                    apply(resultKey(result, `${started.jobId}i${result.seq}`), buffer, false);
                     if (title) {
                         clearProgress();
                         toasts.show({ type: 'info', title, message: result.summary, timeout: 6000 });
@@ -350,7 +343,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 const newStage = Boolean(current.stage) && current.stage !== lastStage;
                 if (newStage) lastStage = current.stage ?? null;
                 if (current.status === 'running' && current.stage !== 'scene' && (newStage || eta)) {
-                    showProgress(`${applied ? 'Calage en cours' : 'Étape'} : ${stepName}${eta}`, newStage);
+                    showProgress(`${session.showsPartial ? 'Calage en cours' : 'Étape'} : ${stepName}${eta}`, newStage);
                 }
                 if (current.status === 'running') followPlayer(current.jobId);
                 // A fast final result makes partial ones useless: wait interimDelayMs first.
@@ -360,20 +353,25 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 }
             };
             const job: Job = await waitForJob(settings.serviceUrl, started, onUpdate, controller.signal);
+            // From here on, a partial result still downloading is dropped.
+            session.jobDone();
             clearProgress();
-            if (controller.signal.aborted || !job.result) return;
+            if (controller.signal.aborted) return;
+            if (!job.result) throw new ServiceError('Le service n\'a pas renvoyé de résultat.');
 
             const buffer = await fetchResult(job.result.srtUrl, controller.signal);
             if (controller.signal.aborted) return;
             const { warnings, cached } = job.result.report;
-            const before = applied as { id: string, buffer: ArrayBuffer } | null;
-            const added = apply(resultKey(job.result, job.jobId), buffer);
+            const replacesPartial = session.showsPartial;
+            apply(resultKey(job.result, job.jobId), buffer, true);
+            const notSelected = session.overridden ?
+                ['Ajouté sans être sélectionné : tu as choisi un autre sous-titre entre-temps.'] : [];
             toasts.show({
-                type: warnings.length > 0 ? 'info' : 'success',
-                title: !before ? cached ? 'Sous-titres synchronisés (cache)' : 'Sous-titres synchronisés' :
-                    added ? 'Sous-titres synchronisés (définitif)' : 'Sous-titres synchronisés (définitif, identique)',
-                message: [job.result.summary, ...warnings].join('\n'),
-                timeout: warnings.length > 0 ? 10000 : 6000,
+                type: warnings.length > 0 || notSelected.length > 0 ? 'info' : 'success',
+                title: replacesPartial ? 'Sous-titres synchronisés (définitif)' :
+                    cached ? 'Sous-titres synchronisés (cache)' : 'Sous-titres synchronisés',
+                message: [job.result.summary, ...notSelected, ...warnings].join('\n'),
+                timeout: warnings.length > 0 || notSelected.length > 0 ? 10000 : 6000,
             });
             setState('done');
             setStep(null);
@@ -438,18 +436,40 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         onModeChange,
     }), [displayState, incompatible, label, mode, onClick, onModeChange, settings.serviceUrl]);
 
-    // One synced entry per original track in the menu: the latest (and the one
-    // shown, if the user picked an older one).
-    const extraSubtitlesTracks = useMemo(() => menuProps.extraSubtitlesTracks.filter((track) => {
-        const source = sources.current.get(track.id);
-        if (!source || track.id === menuProps.selectedExtraSubtitlesTrackId) return true;
-        const newest = latest.current.get(source.id);
-        return newest === undefined || newest === track.id;
-        // latestVersion: the maps above are refs, this recomputes when they change.
+    // One synced entry per original track in the menu: the newest listed (and
+    // the one shown, if the user picked an older one).
+    const extraSubtitlesTracks = useMemo(
+        () => synced.current.visible(menuProps.extraSubtitlesTracks, menuProps.selectedExtraSubtitlesTrackId),
+        // syncedVersion: `synced` is a ref, this recomputes when it changes.
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }), [menuProps.extraSubtitlesTracks, menuProps.selectedExtraSubtitlesTrackId, latestVersion]);
+        [menuProps.extraSubtitlesTracks, menuProps.selectedExtraSubtitlesTrackId, syncedVersion],
+    );
 
-    return useMemo(() => ({ ...menuProps, extraSubtitlesTracks, alassSync }), [menuProps, extraSubtitlesTracks, alassSync]);
+    // Picks made in the menu are the user's: a choice other than the running
+    // sync's own tracks keeps that sync from selecting its next result.
+    const notePick = useCallback((id: string | null) => {
+        const session = activeRun.current;
+        if (!session) return;
+        session.picked(id);
+        if (session.overridden && session.owns(pendingSelection.current)) pendingSelection.current = null;
+    }, []);
+    const onExtraSubtitlesTrackSelected = useCallback((track: Track | null) => {
+        notePick(track?.id ?? null);
+        menuPropsRef.current.onExtraSubtitlesTrackSelected(track);
+    }, [notePick]);
+    const onSubtitlesTrackSelected = useCallback((track: unknown) => {
+        notePick(null);
+        menuPropsRef.current.onSubtitlesTrackSelected?.(track);
+    }, [notePick]);
+    const hasEmbeddedCallback = typeof menuProps.onSubtitlesTrackSelected === 'function';
+
+    return useMemo(() => ({
+        ...menuProps,
+        extraSubtitlesTracks,
+        onExtraSubtitlesTrackSelected,
+        ...(hasEmbeddedCallback ? { onSubtitlesTrackSelected } : {}),
+        alassSync,
+    }), [menuProps, extraSubtitlesTracks, onExtraSubtitlesTrackSelected, hasEmbeddedCallback, onSubtitlesTrackSelected, alassSync]);
 };
 
 export default useAlassSync;
