@@ -6,8 +6,8 @@ un service local. Il ne touche ni à l'Auto Sync de Stremio ni aux contrôles
 Supporter.
 
 Il ajoute aussi des réglages perso du lecteur de la coquille (mpv) : vitesse
-qui suit mpv et démarre à celle de `mpv.conf`, menu vitesse par paliers de 0,1,
-raccourcis D/S, zoom « Recadré » par défaut. Voir « Chantier perso » plus bas.
+qui suit mpv et démarre à celle de `mpv.conf`, menu vitesse au pas de 0,1,
+raccourcis D/S et [/] à ±0,1, zoom « Recadré » par défaut. Voir « Chantier perso » plus bas.
 
 La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 
@@ -17,7 +17,7 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 - `.github/workflows/autosync-release.yml` : rebase quotidien, build et release `latest`.
 - `tests/autosyncSession.test.js` : partiel puis final (voir `syncSession.ts`).
 - `tests/autosyncUiLog.test.js` : journal des événements de l'UI (voir `uiLog.ts`).
-- `tests/autosyncPerso.test.js` : vitesse (paliers, arrondi, format, vitesse de départ) et réglages perso (voir `src/custom/perso/`).
+- `tests/autosyncPerso.test.js` : vitesse (pas, bornes, arrondi, format, raccourcis du menu, vitesse de départ) et réglages perso (voir `src/custom/perso/`).
 - `autosync-service/` : service Python local (ffmpeg + alass). Voir son README.
   Il contient aussi le launcher Windows (`autosync/launcher.py`, `winsys.py`,
   `uiupdate.py`, `uiserver.py`) : un seul processus Python sert le service et
@@ -36,10 +36,10 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
   - `settings.ts` : URL du service, mode et `interimDelayMs`, dans `localStorage` (clé `autosyncAlass`).
 - `src/custom/perso/` : réglages perso du lecteur (voir « Chantier perso »).
   - `usePersoVideo.ts` : enveloppe le résultat de `useVideo()`. `state.playbackSpeed` devient la dernière vitesse annoncée par mpv (événements `mpv-prop-change` de la coquille). À chaque chargement d'un fichier par mpv (`mpv-event-video-ready` avec `ready: false`, ou nouveau `path`), envoie la vitesse de départ et le zoom du flux (ou le zoom par défaut).
-  - `speed.ts` : paliers (0,5 à 3 par 0,1), arrondi, format « 1,5 », vitesse de départ (première vitesse annoncée par mpv dans la session de la coquille, gardée en `sessionStorage`, clé `autosyncPersoMpvSpeed`).
-  - `usePersoSpeedKeys.ts` : raccourci `persoSpeed` (S = -0,1, D = +0,1) et état de l'indicateur (2 s).
+  - `speed.ts` : bornes (0,5 à 3) et pas (0,1), arrondi, formats « 1,5 » et « 1,25 »/« 1 », raccourcis du menu (1, 1,25, 1,5, 2), vitesse de départ (première vitesse annoncée par mpv dans la session de la coquille, gardée en `sessionStorage`, clé `autosyncPersoMpvSpeed`).
+  - `usePersoSpeedKeys.ts` : raccourci `persoSpeed` (S et [ = -0,1, D et ] = +0,1) et état de l'indicateur (2 s).
   - `SpeedOsd.tsx`, `SpeedOsd.less` : indicateur « Vitesse 1,5x ».
-  - `SpeedMenu.tsx`, `SpeedMenu.less` : menu vitesse (une ligne par unité, une colonne par dixième), mêmes props que celui d'upstream.
+  - `SpeedMenu.tsx`, `SpeedMenu.less` : menu vitesse, mêmes props que celui d'upstream. De haut en bas : la vitesse entre deux boutons − et + (±0,1, dans le style du `Stepper` du menu sous-titres), le curseur (0,5 à 3, pas de 0,1), une ligne 1x, 1,25x, 1,5x, 2x et « Défaut 1,4x » (vitesse de départ relevée, mise en avant quand elle est active, absente tant qu'elle n'est pas connue).
   - `settings.ts` : zoom par défaut (`contain`, `cover`, `fill` ; `cover` par défaut) dans `localStorage` (clé `autosyncPerso`).
   - `PersoSettings.tsx` : groupe « Autosync / perso » de Paramètres > Lecteur (zoom par défaut, vitesse de départ relevée).
 
@@ -86,13 +86,15 @@ coquille (voir plus bas), `usePersoVideo` repasse derrière.
 1. Import : `import { PersoSettings } from 'stremio/custom/perso';`
 2. Dernier enfant du `React.Fragment`, après le groupe « Avancé » : `<PersoSettings />`
 
-### `src/common/Shortcuts/shortcuts.json` (3 changements)
+### `src/common/Shortcuts/shortcuts.json` (4 changements)
 
 1. `subtitlesMenu` : `[["J"]]` (au lieu de `[["S"]]`).
 2. `statisticsMenu` (maintien « détails ») : `[["Shift", "D"]]` (au lieu de `[["D"]]`).
    Le relâchement dans `onKeyUp` de Player.js teste toujours `KeyD`/`D` : rien à changer.
-3. Nouvelle entrée après `speed` : `persoSpeed`, libellé `Vitesse -0,1 / +0,1`,
-   `[["S"], ["D"]]` (l'ordre compte : combo 0 = S, plus lent).
+3. Entrée `speed` d'upstream (`[` et `]`, ±0,25) supprimée : son
+   `useShortcut('speed', ...)` reste dans Player.js mais ne se déclenche plus.
+4. À sa place, `persoSpeed`, libellé `Vitesse -0,1 / +0,1`,
+   `[["S"], ["D"], ["["], ["]"]]` (l'ordre compte : combo pair = plus lent).
 
 `infoMenu` reste sur I.
 
@@ -169,7 +171,10 @@ d'accroche listés plus haut, tests dans `tests/autosyncPerso.test.js`.
 
 1. L'UI (menu vitesse, `playbackSpeed`) montre toujours la vitesse réelle de mpv,
    y compris celle de `mpv.conf` (`speed=1.40`), jamais 1x par erreur.
-2. Menu vitesse par paliers de 0,1 de 0,5 à 3.
+2. Menu vitesse au pas de 0,1 de 0,5 à 3. Première version (grille de 26
+   boutons) jugée peu lisible au test ; refaite : valeur entre − et +,
+   curseur, une ligne 1x, 1,25x, 1,5x, 2x, « Défaut 1,4x ». `[` et `]` alignés
+   sur ±0,1.
 3. D = +0,1, S = -0,1 à partir de la vitesse réelle, indicateur « Vitesse 1,5x »
    pendant 2 s, rien dans un champ texte. Sous-titres sur J, I reste le panneau
    d'infos, le maintien « détails » passe sur Maj+D.
@@ -239,7 +244,6 @@ chaque chargement.
 
 ### Limites connues
 
-- `[` et `]` (raccourci `speed` d'upstream) restent à ±0,25, bornés à 0,25-2.
 - À chaque chargement, l'indicateur d'upstream peut afficher le zoom
   (« Ajuster » de l'`unload`, puis celui appliqué).
 - Hors coquille (navigateur), rien ne change : ni vitesse de départ ni zoom
@@ -268,5 +272,7 @@ $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--unsafely-treat-insecure-origin-a
 
 ### État
 
-Commits sur `autosync` (un par point), non poussés : à pousser après le test
-de l'utilisateur dans la coquille.
+Commits sur `autosync` (un par point). Premier test dans la coquille réussi le
+2026-12-08 : vitesse suivie, D/S, J, I, Maj+D, zoom recadré, vitesse de départ
+sur la vidéo suivante. Menu vitesse refait ensuite ; push et Action à la main
+après le second test.
