@@ -5,8 +5,11 @@ subtitle (candidate.srt) and the reference the service extracted for it:
 
   kind "subtitles-samples": reference.srt holds the cues of the embedded text
     track inside the sample windows. The candidate is aligned as in the
-    samples stage, then compared window by window with the reference and with
-    the offsets measured by hand for each window (expectedWindowOffsetsMs).
+    samples stage; when the windows disagree, it is corrected by zones as the
+    service does without a full analysis. Extra windows cannot be read without
+    the video, so the cuts are only placed between the sample windows. Then
+    compared window by window with the reference and with the offsets
+    measured by hand for each window (expectedWindowOffsetsMs).
   kind "audio-full": reference.wav is the whole audio track (8 kHz mono). The
     candidate is aligned as in the full analysis, then its cue starts are
     compared with the sound onsets (end of silences found by ffmpeg
@@ -31,7 +34,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from autosync import pipeline, subs  # noqa: E402
+from autosync import pipeline, subs, zones  # noqa: E402
 from autosync.config import load_settings  # noqa: E402
 from autosync.pipeline import SyncRequest, VideoSource  # noqa: E402
 
@@ -112,6 +115,22 @@ def replay(settings, folder: Path) -> bool:
             meta = {"windows": None, "durationMs": duration}
         result, corrected = pipeline._align(settings, request, candidate, reference, meta, workdir,
                                             lambda step, stage=None: None, case["kind"])
+        if case["kind"] == "subtitles-samples" and "cut" in result["issues"]:
+            initial = [(s, l, subs.cues_in_range(reference_cues, s, s + l)) for s, l in case["windows"]]
+            zoned = zones.correct_by_zones(settings, candidate, pipeline._for_alignment(candidate), initial,
+                                           lambda start, length: None, duration,
+                                           round(request.sample_minutes_steps[0] * 60_000),
+                                           settings.cut_search_precision_s * 1000, settings.cut_search_max_bytes,
+                                           workdir, max_shift_ms=settings.cut_search_max_shift_s * 1000)
+            if zoned is not None:
+                corrected = zoned.corrected
+                result = {"issues": ["cutImprecise"] if zoned.unresolved else [],
+                          "correction": {"ratio": zoned.ratio, "offsetMs": zoned.segments[0]["offset_ms"],
+                                         "splits": len(zoned.cuts)}}
+                print("zones: " + ", ".join(f"{seg['offset_ms'] / 1000:+.3f} s jusqu'à {seg['end_ms'] / 60000:.0f} min"
+                                            for seg in zoned.segments)
+                      + " | coupures vers " + ", ".join(f"{c.at_ms / 60000:.0f} min (± {c.uncertainty_ms / 60000:.0f})"
+                                                       for c in zoned.cuts))
     correction = result["correction"]
     print(f"correction: ratio {correction['ratio']}, offset {correction['offsetMs']} ms, "
           f"{correction['splits']} cut(s); issues {result['issues']}")

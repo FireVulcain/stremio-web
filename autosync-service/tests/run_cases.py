@@ -66,13 +66,13 @@ def main() -> int:
                     if report["warnings"]:
                         problems.append("full output still inconsistent")
                 elif mode == "samples":
-                    if not report["warnings"]:
-                        problems.append("cut not flagged")
-                    # Without the full analysis, one offset fits one side of the cut:
-                    # either side is acceptable once the cut is flagged.
-                    after_cut = expected_offset - truth.get("cutShiftMs", 6000)
-                    if abs(main_offset - after_cut) <= OFFSET_TOLERANCE_MS:
-                        main_offset = expected_offset
+                    # Without the full analysis: correction by zones, the cut located
+                    # with extra windows (see run_zone_cases.py for several cuts).
+                    cuts = report.get("cuts") or []
+                    if len(cuts) != 1 or abs(cuts[0]["atMs"] - truth["splitAtMs"]) > 60_000:
+                        problems.append(f"cut not located: {cuts}")
+                    else:
+                        main_offset = correction["segments"][0]["offset_ms"]
                 # window mode: the cut is after the window, nothing to detect.
             if abs(main_offset - expected_offset) > OFFSET_TOLERANCE_MS:
                 problems.append(f"offset {main_offset} != {expected_offset}")
@@ -85,13 +85,13 @@ def main() -> int:
             failures += bool(problems)
             print(f"{status} {name:10s} {mode:8s} {summary(report)} | warnings={len(report['warnings'])} "
                   f"| {'>'.join(stages)} | {report['read']['bytes'] / 1048576:.1f} MiB | {report['elapsedS']} s {'; '.join(problems)}")
-    # Size guard: above auto_full_max_bytes, auto proposes the full analysis instead.
+    # Size guard: above auto_full_max_bytes, no full analysis: zones with the cut located.
     guarded = dataclasses.replace(settings, auto_full_max_bytes=1_000_000)
     with tempfile.TemporaryDirectory() as workdir:
         request = SyncRequest(video=video, subtitle=(media / "cut.srt").read_bytes(), mode="auto")
         report, _ = run_sync(guarded, request, Path(workdir), Path(workdir) / "refs")
     stages = [stage["name"] for stage in report["stages"]]
-    guard_ok = "full" not in stages and any("mode Complet" in w for w in report["warnings"])
+    guard_ok = stages == ["samples-2", "zones"] and len(report.get("cuts") or []) == 1
     failures += not guard_ok
     print(f"{'OK  ' if guard_ok else 'FAIL'} size guard: {'>'.join(stages)} | {report['warnings']}")
     print("all passed" if failures == 0 else f"{failures} failure(s)")

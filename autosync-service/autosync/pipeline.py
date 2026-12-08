@@ -8,13 +8,14 @@ import hashlib
 import json
 import logging
 import shutil
+import statistics
 import time
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import align, audio, media, subs
+from . import align, audio, media, subs, zones
 from .config import VERSION, Settings
 
 log = logging.getLogger("autosync.pipeline")
@@ -430,6 +431,85 @@ def _align(settings: Settings, request: SyncRequest, candidate: list[subs.Cue], 
     return result, corrected
 
 
+def _signed_gaps(corrected: list[subs.Cue], reference: list[subs.Cue]) -> tuple[int | None, float | None]:
+    """Median of corrected.start - reference.start (cues within 1 s) and the share within 300 ms."""
+    starts = sorted(c.start for c in corrected)
+    gaps = []
+    for cue in reference:
+        i = bisect.bisect_left(starts, cue.start)
+        near = [starts[k] for k in (i - 1, i) if 0 <= k < len(starts)]
+        if near:
+            best = min(near, key=lambda s: abs(s - cue.start))
+            if abs(best - cue.start) <= 1000:
+                gaps.append(best - cue.start)
+    if not reference:
+        return None, None
+    close = sum(1 for g in gaps if abs(g) <= 300) / len(reference)
+    return (int(statistics.median(gaps)) if gaps else None), round(close, 3)
+
+
+def _zones_stage(settings: Settings, request: SyncRequest, candidate: list[subs.Cue], reference: dict,
+                 meta: dict, workdir: Path, progress: Progress) -> tuple[dict | None, list[subs.Cue]]:
+    """Samples that disagree and no full analysis: one offset per zone, cuts located
+    with extra windows within the read budget (see zones.py)."""
+    label = "Extraits et localisation des coupures"
+    progress(label, stage="zones")
+    zone_dir = workdir / "zones"
+    zone_dir.mkdir(exist_ok=True)
+    probe = media.probe(settings, request.video.url, request.video.allow_file)
+    track = media.choose_reference_track(probe.subtitles, request.exclude_reference_languages)
+    if track is None:
+        return None, []
+    count = [0]
+
+    def fetch(start_ms: int, length_ms: int):
+        count[0] += 1
+        folder = zone_dir / f"extra_{count[0]}"
+        folder.mkdir(exist_ok=True)
+        cues, reads = _extract_reference(settings, request, probe, track, [(start_ms, length_ms)], folder,
+                                         lambda step, stage=None: None, label)
+        return cues, sum(stats.bytes for stats in reads)
+
+    window_ms = round((request.sample_minutes or request.sample_minutes_steps[0]) * 60_000)
+    initial = [(s, l, subs.cues_in_range(reference["cues"], s, s + l)) for s, l in meta["windows"]]
+    result = zones.correct_by_zones(settings, candidate, _for_alignment(candidate), initial, fetch,
+                                    meta["durationMs"], window_ms, settings.cut_search_precision_s * 1000,
+                                    settings.cut_search_max_bytes, zone_dir,
+                                    lambda step: progress(f"{label} : {step}"),
+                                    settings.cut_search_max_shift_s * 1000)
+    if result is None:
+        return None, []
+    checks = []
+    for window in result.windows:
+        residual, rate = _signed_gaps(result.corrected, window.cues)
+        checks.append({"startMs": window.start_ms, "durationMs": window.length_ms, "referenceCues": len(window.cues),
+                       "residualMs": residual, "matchRate": rate, "added": window.added})
+    issues = []
+    if result.unresolved:
+        issues.append("cutImprecise")
+    rates = [c["matchRate"] for c in checks if c["matchRate"] is not None and c["referenceCues"] >= zones.MIN_WINDOW_CUES]
+    if not rates or min(rates) < 0.5:
+        issues.append("lowMatch")
+    main = max(result.segments, key=lambda segment: segment["cues"])
+    stage = {
+        "name": "zones",
+        "label": label,
+        "read": {"cached": False, "bytes": result.read_bytes},
+        "windows": [{"startMs": w.start_ms, "durationMs": w.length_ms, "added": w.added} for w in result.windows],
+        "referenceCues": len(reference["cues"]) + sum(len(w.cues) for w in result.windows if w.added),
+        "windowCues": [len(w.cues) for w in result.windows],
+        "correction": {"ratio": result.ratio, "ratioLabel": align.ratio_label(result.ratio),
+                       "offsetMs": main["offset_ms"], "segments": result.segments, "splits": len(result.cuts)},
+        "checks": checks,
+        "issues": issues,
+        "cuts": [{"atMs": cut.at_ms, "uncertaintyMs": cut.uncertainty_ms} for cut in result.cuts],
+        "extraWindows": sum(1 for w in result.windows if w.added),
+        "budgetExhausted": result.budget_exhausted,
+    }
+    log.info("zones: %s", json.dumps({k: stage[k] for k in ("correction", "cuts", "extraWindows", "budgetExhausted")}))
+    return stage, result.corrected
+
+
 def _size(size_bytes: int | None) -> str:
     if not size_bytes:
         return "taille inconnue"
@@ -499,7 +579,23 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
 
     warnings: list[str] = []
     last = stages[-1]
-    if audio_full_skipped:
+    zones_done = False
+    full_allowed = request.mode == "auto" and not (meta.get("sizeBytes") or 0) > request.auto_full_max_bytes
+    if (last["name"].startswith("samples") and "cut" in last["issues"] and meta.get("method") == "subtitles"
+            and not full_allowed):
+        zone_stage, zone_corrected = _zones_stage(settings, stage_request, candidate, reference, meta, workdir,
+                                                  progress)
+        if zone_stage is not None:
+            stages.append(zone_stage)
+            best = (zone_stage, zone_corrected, meta)
+            zones_done = True
+            if zone_stage["budgetExhausted"] or zone_stage["issues"]:
+                warnings.append(f"Coupures localisées à quelques minutes près seulement (budget de lecture de "
+                                f"{_size(settings.cut_search_max_bytes)} atteint) : l'analyse complète est plus sûre "
+                                f"(environ {_size(meta.get('sizeBytes'))} à lire).")
+    if zones_done:
+        pass
+    elif audio_full_skipped:
         warnings.append("Repli audio : les extraits sont peu fiables, analyse complète conseillée "
                         f"(mode Complet, environ {_size(audio_full_skipped)} à lire).")
     elif request.mode == "auto" and last["issues"] and last["name"] != "full":
@@ -525,6 +621,8 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
         raise SyncError("La piste de référence contient trop peu de répliques dans les fenêtres analysées.")
     final, corrected, meta = best
     issues = final["issues"]
+    # A framerate ratio is announced only if it explains the windows.
+    ratio_trusted = final["name"] in ("full", "zones") or "cut" not in issues
     if final["name"] == "full":
         if "cut" in issues:
             warnings.append("Décalages différents selon les fenêtres : résultat à vérifier.")
@@ -544,6 +642,9 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
         "reference": meta["source"],
         "windows": final["windows"],
         "correction": final["correction"],
+        "ratioTrusted": ratio_trusted,
+        "cuts": final.get("cuts"),
+        "extraWindows": final.get("extraWindows"),
         "checks": final["checks"],
         "warnings": warnings,
         "cues": len(corrected),
@@ -556,6 +657,11 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
     log.info("result: %s", json.dumps({k: report[k] for k in ("mode", "stage", "correction", "warnings")},
                                       ensure_ascii=False))
     return report, subs.write_srt(corrected)
+
+
+def _clock(ms: int) -> str:
+    minutes = round(ms / 60_000)
+    return f"{minutes // 60} h {minutes % 60:02d}" if minutes >= 60 else f"{minutes} min"
 
 
 def summary(report: dict) -> str:
@@ -572,11 +678,20 @@ def summary(report: dict) -> str:
     parts = [method, report.get("stageLabel", "").lower() or report["mode"]]
     offset = correction["offsetMs"] / 1000
     parts.append(f"décalage {offset:+.2f} s".replace(".", ","))
-    if correction["ratioLabel"]:
+    if not report.get("ratioTrusted", True):
+        pass
+    elif correction["ratioLabel"]:
         parts.append(f"framerate {correction['ratioLabel']}")
     elif abs(correction["ratio"] - 1) >= align.RATIO_TOLERANCE:
         parts.append(f"ratio {correction['ratio']:.4f}".replace(".", ","))
-    if correction["splits"]:
+    if report.get("cuts"):
+        cuts = report["cuts"]
+        spread = max(cut["uncertaintyMs"] for cut in cuts)
+        where = ", ".join(_clock(cut["atMs"]) for cut in cuts)
+        parts.append(f"{len(cuts)} coupure(s) vers {where} (± {max(1, round(spread / 60_000))} min)")
+        if report.get("extraWindows"):
+            parts.append(f"{report['extraWindows']} extrait(s) en plus")
+    elif correction["splits"]:
         offsets = ", ".join(f"{s['offset_ms'] / 1000:+.1f} s".replace(".", ",") for s in correction["segments"][:4])
         parts.append(f"{correction['splits']} coupure(s) ({offsets})")
     if report.get("stage") == "window":

@@ -40,6 +40,7 @@ FPS_23976 = 24000 / 1001
 
 def variants(truth: list[Cue], duration_ms: int) -> dict[str, tuple[list[Cue], str]]:
     cut_at = int(duration_ms * 0.45)
+    first, second = int(duration_ms * 0.3), int(duration_ms * 0.7)
 
     def make(transform) -> list[Cue]:
         return [Cue(round(transform(c.start)), round(transform(c.end)), c.text) for c in truth]
@@ -50,6 +51,12 @@ def variants(truth: list[Cue], duration_ms: int) -> dict[str, tuple[list[Cue], s
         "fps24": (make(lambda t: t * FPS_23976 / 24 - 700), "24/23,976, -0,7 s"),
         "cut": (make(lambda t: t + 1500 + (5000 if t >= cut_at else 0)),
                 f"+1,5 s puis +6,5 s après {cut_at // 60000} min"),
+        # Two cuts, the second large (a release with other scenes, as in eye test 1).
+        "cuts2": (make(lambda t: t + 1500 + (5000 if t >= first else 0) + (30000 if t >= second else 0)),
+                  f"+1,5 s, +6,5 s après {first // 60000} min, +36,5 s après {second // 60000} min"),
+        # A real framerate change plus a cut: the ratio must still be found.
+        "fps25cut": (make(lambda t: t * FPS_23976 / 25 + 1000 + (8000 if t >= cut_at else 0)),
+                     f"25/23,976, +1 s puis +9 s après {cut_at // 60000} min"),
     }
 
 
@@ -100,6 +107,7 @@ def main() -> int:
     parser.add_argument("--name", help="dossier de sortie (défaut : hash de l'URL)")
     parser.add_argument("--modes", default="auto,samples,samples4,window,full")
     parser.add_argument("--truth-lang", default="fre")
+    parser.add_argument("--variants", help="variantes à lancer, séparées par des virgules (défaut : toutes)")
     parser.add_argument("--audio-only", action="store_true", help="référence audio même s'il y a une piste texte")
     parser.add_argument("--audio-track", type=int, help="rang de la piste audio (0 = première)")
     args = parser.parse_args()
@@ -163,6 +171,8 @@ def main() -> int:
     reference_cache = out / "references"
     stage_reads: dict[str, dict] = report.setdefault("stageReads", {})
     for name, (cues, description) in variants(truth, probe.duration_ms or truth[-1].end).items():
+        if args.variants and name not in args.variants.split(","):
+            continue
         path = out / "variants" / f"{name}.srt"
         save_srt(cues, path)
         for mode in modes:
@@ -187,6 +197,8 @@ def main() -> int:
                     stage_reads[stage["name"]] = {**stage["read"], "openSeekBytes": seek, "windows": windows}
             stages = [stage["name"] for stage in result["stages"]]
             cost = sum(stage_reads.get(stage, {}).get("bytes", 0) for stage in stages)
+            # Zones read extra windows each time (not cached): count what this run read.
+            cost += sum(stage["read"].get("bytes", 0) for stage in result["stages"] if stage["name"] == "zones")
             run = {"variant": name, "degradation": description, "mode": mode, "stages": stages,
                    "readBytes": cost, "summary": summary(result), "warnings": result["warnings"],
                    "error": measured, "seconds": round(elapsed, 1)}

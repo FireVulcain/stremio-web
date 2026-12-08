@@ -68,6 +68,21 @@ En modes `samples` et `window`, la référence ne couvre que les fenêtres, mais
 candidat est complet : alass trouve un seul décalage et un seul ratio pour tout le
 fichier et les applique directement.
 
+**Correction par zones.** Quand les extraits sont en désaccord (coupure) et que
+l'analyse complète ne tourne pas (mode `samples`, ou `auto` au-delà de
+`auto_full_max_bytes`), chaque fenêtre reçoit son propre décalage (alass sur
+cette fenêtre seule, recherche bornée à `cut_search_max_shift_s`, 2 min par
+défaut, autour du décalage global des extraits). Un ratio de framerate n'est
+retenu que s'il explique toutes les fenêtres, ou à défaut le plus de fenêtres
+voisines : jamais pour absorber des coupures. Entre deux fenêtres voisines en
+désaccord, un extrait est lu au milieu, et ainsi de suite jusqu'à ce que la
+coupure tienne dans moins de `cut_search_precision_s` (60 s), dans la limite de
+`cut_search_max_bytes` lus (4 Go par défaut). Les répliques de référence des deux
+fenêtres qui encadrent la coupure disent ensuite, une par une, quel décalage
+tient, ce qui place la coupure. Le toast donne le nombre de coupures, leur
+position approximative et le nombre d'extraits en plus. Si le budget est
+atteint, il le dit et propose l'analyse complète.
+
 Le mode `window` ne voit que le début : une coupure plus loin dans le film passe
 inaperçue, et le toast le rappelle.
 
@@ -151,6 +166,9 @@ Les valeurs par défaut sont dans `autosync/config.py`. Pour les changer : un
 d'environnement `AUTOSYNC_<NOM>`, par exemple `AUTOSYNC_PORT=11500` ou
 `AUTOSYNC_ALLOWED_ORIGINS=https://firevulcain.github.io,https://localhost:8080`.
 
+Réglages de lecture : `auto_full_max_bytes` (8 Go), `cut_search_max_bytes`
+(4 Go), `cut_search_precision_s` (60), `cut_search_max_shift_s` (120).
+
 ## Cache et logs
 
 `data/references/` garde la référence extraite par (vidéo, mode, fenêtres) : essayer
@@ -189,6 +207,14 @@ Tests unitaires de la mesure du ratio et du décalage (toutes les paires de fram
 ```powershell
 .venv\Scripts\python tests\run_audio_cases.py
 ```
+
+```powershell
+.venv\Scripts\python tests\run_zone_cases.py
+```
+
+Correction par zones sur `test.mkv` : candidats à deux coupures, en mode
+`samples` et en `auto` au-delà du garde-fou. Vérifie les deux coupures (à 1 min
+près), le placement des répliques et l'absence de ratio inventé.
 
 Repli audio (Windows uniquement, voix System.Speech). Le premier crée
 `test_audio.mkv` sans sous-titres, avec deux pistes audio : 0 rus par défaut (voix

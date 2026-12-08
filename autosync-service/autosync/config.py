@@ -57,6 +57,12 @@ class Settings:
     # auto mode: above this file size, no automatic switch to the full analysis
     # (the toast proposes it, with the size).
     auto_full_max_bytes: int = 8_000_000_000
+    # Samples that disagree, without a full analysis: extra windows to locate
+    # the cuts, within this read budget, until a cut is known to about this.
+    cut_search_max_bytes: int = 4_000_000_000
+    cut_search_precision_s: int = 60
+    # Largest offset change a cut may bring, from the global offset of the samples.
+    cut_search_max_shift_s: int = 120
 
     max_concurrent_jobs: int = 2
     max_queued_jobs: int = 8
