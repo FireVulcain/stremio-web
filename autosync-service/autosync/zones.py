@@ -10,6 +10,13 @@ read budget is spent. The reference cues of the two windows around a cut then
 tell, cue by cue, which offset holds: the cut lies between the last cue of one
 and the first cue of the other.
 
+Once the cut search is done, the ratio is chosen again on every window: a
+drift the three samples could not tell from cuts (eye test 1, 24/23,976) shows
+as fewer zones of constant offset at the right ratio. Windows are also read at
+the start and the end of the video, outside the samples. A window offset is
+trusted only if it clearly beats every other offset of the search range: in
+dense dialogue a wrong offset can still match half the cues.
+
 The candidate gets one offset per zone, the zones being cut at those points.
 """
 
@@ -36,6 +43,12 @@ MATCH_MS = 300
 RELIABLE_MS = 750
 MIN_WINDOW_CUES = 8
 MIN_MATCH_RATE = 0.5
+# In dense dialogue, a wrong offset can still put half the cues within 750 ms
+# (eye test 1, 95 to 101 min). The offset must also beat every other offset of
+# the search range, 3 s away or more, by this much on the score below.
+MIN_CONTRAST = 0.1
+CONTRAST_EXCLUDE_MS = 3_000
+CONTRAST_STEP_MS = 500
 
 # fetch(start_ms, length_ms) -> (reference cues of that window, bytes read), or
 # None when the window cannot be read (replay without the video).
@@ -106,14 +119,100 @@ def window_offset(settings: Settings, window: Window, candidate: list[subs.Cue],
     if offset is None or abs(offset - around_ms) > max_shift_ms:
         log.info("zones: window at %d ms, offset %s too far from %s: not trusted", window.start_ms, offset, around_ms)
         return
-    starts = sorted(c.start + offset for c in scaled)
+    base = sorted(c.start for c in scaled)
+    starts = [start + offset for start in base]
     window.match[ratio] = round(_match_rate(window.cues, starts), 3)
-    if _match_rate(window.cues, starts, RELIABLE_MS) >= MIN_MATCH_RATE:
-        window.offsets[ratio] = offset
+    if _match_rate(window.cues, starts, RELIABLE_MS) < MIN_MATCH_RATE:
+        return
+    contrast = _contrast(window.cues, base, offset, around_ms, max_shift_ms)
+    if contrast < MIN_CONTRAST:
+        log.info("zones: window at %d ms, offset %d not clearly better than others (contrast %.2f): not trusted",
+                 window.start_ms, offset, contrast)
+        return
+    window.offsets[ratio] = offset
+
+
+def _score(reference: list[subs.Cue], starts: list[int]) -> float:
+    return _match_rate(reference, starts, MATCH_MS) + _match_rate(reference, starts, RELIABLE_MS)
+
+
+def _contrast(reference: list[subs.Cue], base: list[int], offset: int, around_ms: int, max_shift_ms: int) -> float:
+    """Score of `offset` minus the best score of the other offsets in the search range."""
+    lo, hi = reference[0].start - 30_000, reference[-1].start + 30_000
+    window_base = [b for b in base if lo - around_ms - max_shift_ms <= b <= hi - around_ms + max_shift_ms]
+    own = _score(reference, [b + offset for b in window_base])
+    best = 0.0
+    for other in range(around_ms - max_shift_ms, around_ms + max_shift_ms + 1, CONTRAST_STEP_MS):
+        if abs(other - offset) >= CONTRAST_EXCLUDE_MS:
+            best = max(best, _score(reference, [b + other for b in window_base]))
+    return own - best
 
 
 def _agree(a: int | None, b: int | None) -> bool:
     return a is not None and b is not None and abs(a - b) <= TOLERANCE_MS
+
+
+# Windows tried from each edge of the video inwards.
+EDGE_TRIES = 3
+# Windows needed before the ratio is chosen again on all of them.
+RECHOOSE_MIN_WINDOWS = 5
+# A window offset projected to another ratio is refined by alass within this range.
+REFINE_SHIFT_MS = 5_000
+
+
+def zone_count(offsets: list[int | None]) -> int:
+    """Runs of windows (in time order) whose offsets stay within TOLERANCE_MS of each other."""
+    known = [o for o in offsets if o is not None]
+    if not known:
+        return 0
+    count, low, high = 1, known[0], known[0]
+    for offset in known[1:]:
+        if max(high, offset) - min(low, offset) > TOLERANCE_MS:
+            count, low, high = count + 1, offset, offset
+        else:
+            low, high = min(low, offset), max(high, offset)
+    return count
+
+
+def _projected(window: Window, ratio: float, other: float) -> int | None:
+    """Offset of this window at another ratio, from its offset at `ratio`.
+
+    The same cues match: reference = ratio * c + o = other * c + o', with c the
+    candidate time at the window centre."""
+    offset = window.offsets.get(ratio)
+    if offset is None:
+        return None
+    candidate_ms = (window.start_ms + window.length_ms / 2 - offset) / ratio
+    return round(offset + (ratio - other) * candidate_ms)
+
+
+def _rechoose_ratio(settings: Settings, windows: list[Window], aligned: list[subs.Cue], ratio: float,
+                    ratios: list[float], workdir: Path) -> float | None:
+    """A better ratio from every window, or None to keep `ratio`.
+
+    Another ratio is taken only if, measured by alass on each window, it splits
+    the windows into fewer zones of constant offset: it then explains the
+    extracts, and cannot be one that absorbs cuts (a wrong ratio adds drift,
+    hence zones). Ties go to the ratio closest to 1."""
+    ordered = sorted(windows, key=lambda w: w.start_ms)
+    if sum(w.offsets.get(ratio) is not None for w in ordered) < RECHOOSE_MIN_WINDOWS:
+        return None
+    current = zone_count([w.offsets.get(ratio) for w in ordered])
+    scores = sorted((zone_count([_projected(w, ratio, other) for w in ordered]), abs(other - 1), other)
+                    for other in ratios if other != ratio)
+    if not scores or scores[0][0] >= current:
+        return None
+    other = scores[0][2]
+    for n, window in enumerate(ordered, start=1):
+        around = _projected(window, ratio, other)
+        if around is None:
+            window.offsets[other] = None
+        else:
+            window_offset(settings, window, aligned, other, workdir, f"x{n}", around, REFINE_SHIFT_MS)
+    measured = zone_count([w.offsets.get(other) for w in ordered])
+    log.info("zones: ratio %s gives %d zone(s) over %d windows (projected %d), ratio %s gave %d", other, measured,
+             len(ordered), scores[0][0], ratio, current)
+    return other if measured < current else None
 
 
 def choose_ratio(windows: list[Window], ratios: list[float]) -> tuple[float, bool]:
@@ -212,45 +311,97 @@ def correct_by_zones(settings: Settings, candidate: list[subs.Cue], aligned: lis
     if len(known) < 2 and not explains:
         return None
 
-    read_bytes = 0
-    budget_exhausted = False
-    stuck: set[tuple[int, int]] = set()
-    added = 0
-    while True:
+    state = {"read_bytes": 0, "added": 0, "budget_exhausted": False}
+    stuck: set[tuple[int, int, float]] = set()
+
+    def search(ratio: float) -> None:
+        """Extra windows between neighbours that disagree at this ratio."""
+        while True:
+            known = sorted((w for w in windows if w.offsets.get(ratio) is not None), key=lambda w: w.start_ms)
+            open_pairs = [(a, b) for a, b in zip(known, known[1:])
+                          if not _agree(a.offsets[ratio], b.offsets[ratio])
+                          and b.start_ms - a.end_ms > precision_ms and (a.start_ms, b.start_ms, ratio) not in stuck]
+            if not open_pairs:
+                return
+            a, b = max(open_pairs, key=lambda pair: pair[1].start_ms - pair[0].end_ms)
+            read_bytes, added = state["read_bytes"], state["added"]
+            cost = read_bytes / added if added else None
+            if cost is not None and read_bytes + cost > budget_bytes:
+                state["budget_exhausted"] = True
+                return
+            start = max(0, (a.end_ms + b.start_ms) // 2 - window_ms // 2)
+            progress(f"localisation des coupures, extrait {added + 1}")
+            fetched = fetch(start, window_ms)
+            if fetched is None:
+                stuck.add((a.start_ms, b.start_ms, ratio))
+                continue
+            cues, size = fetched
+            state["read_bytes"] += size
+            state["added"] += 1
+            window = Window(start, window_ms, cues, added=True)
+            # Bounded around its neighbours' offsets.
+            around = (a.offsets[ratio] + b.offsets[ratio]) // 2
+            window_offset(settings, window, aligned, ratio, workdir, f"a{state['added']}", around,
+                          max_shift_ms + abs(a.offsets[ratio] - b.offsets[ratio]) // 2)
+            windows.append(window)
+            log.info("zones: extra window at %d ms, %d cues, offset %s, %.1f MiB read so far", start, len(cues),
+                     window.offsets.get(ratio), state["read_bytes"] / 1048576)
+            if window.offsets.get(ratio) is None:
+                # No usable cue there (silence, music): this interval stays as is.
+                stuck.add((a.start_ms, b.start_ms, ratio))
+            if state["read_bytes"] >= budget_bytes:
+                state["budget_exhausted"] = True
+                return
+
+    def edges(ratio: float) -> None:
+        """Extra windows at the start and the end of the video, outside the samples.
+
+        A cut before the first sample (another opening) or after the last one
+        would go unseen. Each edge tries windows from the edge inwards (credits
+        or music have no usable cue) until one gives a trusted offset."""
         known = sorted((w for w in windows if w.offsets.get(ratio) is not None), key=lambda w: w.start_ms)
-        open_pairs = [(a, b) for a, b in zip(known, known[1:])
-                      if not _agree(a.offsets[ratio], b.offsets[ratio])
-                      and b.start_ms - a.end_ms > precision_ms and (a.start_ms, b.start_ms) not in stuck]
-        if not open_pairs:
-            break
-        a, b = max(open_pairs, key=lambda pair: pair[1].start_ms - pair[0].end_ms)
-        cost = read_bytes / added if added else None
-        if cost is not None and read_bytes + cost > budget_bytes:
-            budget_exhausted = True
-            break
-        start = max(0, (a.end_ms + b.start_ms) // 2 - window_ms // 2)
-        progress(f"localisation des coupures, extrait {added + 1}")
-        fetched = fetch(start, window_ms)
-        if fetched is None:
-            stuck.add((a.start_ms, b.start_ms))
-            continue
-        cues, size = fetched
-        read_bytes += size
-        added += 1
-        window = Window(start, window_ms, cues, added=True)
-        # Bounded around its neighbours' offsets.
-        around = (a.offsets[ratio] + b.offsets[ratio]) // 2
-        window_offset(settings, window, aligned, ratio, workdir, f"a{added}", around,
-                      max_shift_ms + abs(a.offsets[ratio] - b.offsets[ratio]) // 2)
-        windows.append(window)
-        log.info("zones: extra window at %d ms, %d cues, offset %s, %.1f MiB read so far", start, len(cues),
-                 window.offsets.get(ratio), read_bytes / 1048576)
-        if window.offsets.get(ratio) is None:
-            # No usable cue there (silence, music): this interval stays as is.
-            stuck.add((a.start_ms, b.start_ms))
-        if read_bytes >= budget_bytes:
-            budget_exhausted = True
-            break
+        if not known:
+            return
+        first, last = known[0], known[-1]
+        starts_from_start = range(0, first.start_ms - window_ms, window_ms)
+        starts_from_end = range(duration_ms - window_ms, last.end_ms, -window_ms)
+        for starts, near in ((starts_from_start, first), (starts_from_end, last)):
+            for k, start in enumerate(starts):
+                if k >= EDGE_TRIES or state["budget_exhausted"]:
+                    break
+                read_bytes, added = state["read_bytes"], state["added"]
+                cost = read_bytes / added if added else None
+                if cost is not None and read_bytes + cost > budget_bytes:
+                    state["budget_exhausted"] = True
+                    return
+                progress(f"localisation des coupures, extrait {added + 1}")
+                fetched = fetch(max(0, start), window_ms)
+                if fetched is None:
+                    break
+                cues, size = fetched
+                state["read_bytes"] += size
+                state["added"] += 1
+                window = Window(max(0, start), window_ms, cues, added=True)
+                window_offset(settings, window, aligned, ratio, workdir, f"e{state['added']}", near.offsets[ratio],
+                              max_shift_ms)
+                windows.append(window)
+                log.info("zones: edge window at %d ms, %d cues, offset %s", window.start_ms, len(cues),
+                         window.offsets.get(ratio))
+                if window.offsets.get(ratio) is not None:
+                    break
+
+    search(ratio)
+    # The ratio was chosen from the sample windows only. With the extra windows,
+    # a drift that the samples could not tell from cuts shows: at the right
+    # ratio the windows fall into fewer zones of constant offset. Re-choose it
+    # on every window, then search again at that ratio.
+    rechosen = _rechoose_ratio(settings, windows, aligned, ratio, ratios, workdir)
+    if rechosen is not None:
+        ratio, explains = rechosen, True
+        search(ratio)
+    edges(ratio)
+    search(ratio)
+    read_bytes, budget_exhausted = state["read_bytes"], state["budget_exhausted"]
 
     windows.sort(key=lambda w: w.start_ms)
     known = [w for w in windows if w.offsets.get(ratio) is not None]

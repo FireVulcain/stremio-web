@@ -117,8 +117,18 @@ def replay(settings, folder: Path) -> bool:
                                             lambda step, stage=None: None, case["kind"])
         if case["kind"] == "subtitles-samples" and "cut" in result["issues"]:
             initial = [(s, l, subs.cues_in_range(reference_cues, s, s + l)) for s, l in case["windows"]]
+            # With the whole reference track saved (reference-full.srt), extra
+            # windows are real ones, as the targeted read would give them.
+            full_path = folder / "reference-full.srt"
+            full_reference = subs.load_srt(full_path) if full_path.is_file() else None
+
+            def fetch(start: int, length: int):
+                if full_reference is None:
+                    return None
+                return subs.cues_in_range(full_reference, start - pipeline.MAX_ALIGN_CUE_MS, start + length), 0
+
             zoned = zones.correct_by_zones(settings, candidate, pipeline._for_alignment(candidate), initial,
-                                           lambda start, length: None, duration,
+                                           fetch, duration,
                                            round(request.sample_minutes_steps[0] * 60_000),
                                            settings.cut_search_precision_s * 1000, settings.cut_search_max_bytes,
                                            workdir, max_shift_ms=settings.cut_search_max_shift_s * 1000)
@@ -127,6 +137,8 @@ def replay(settings, folder: Path) -> bool:
                 result = {"issues": ["cutImprecise"] if zoned.unresolved else [],
                           "correction": {"ratio": zoned.ratio, "offsetMs": zoned.segments[0]["offset_ms"],
                                          "splits": len(zoned.cuts)}}
+                print(f"zones: ratio {zoned.ratio:.6f} ({'explique les extraits' if zoned.ratio_explains_all else 'non retenu'}),"
+                      f" {sum(w.added for w in zoned.windows)} extrait(s) en plus")
                 print("zones: " + ", ".join(f"{seg['offset_ms'] / 1000:+.3f} s jusqu'à {seg['end_ms'] / 60000:.0f} min"
                                             for seg in zoned.segments)
                       + " | coupures vers " + ", ".join(f"{c.at_ms / 60000:.0f} min (± {c.uncertainty_ms / 60000:.0f})"
@@ -153,7 +165,45 @@ def replay(settings, folder: Path) -> bool:
               f"(quartiles {q[0]:+.0f} / {q[2]:+.0f}), {len(gaps)}/{len(corrected)} cues near an onset")
         print("  checks: " + ", ".join(f"{c['startMs'] / 60000:.0f} min {c['residualMs']:+d} ms"
                                        for c in result["checks"] if c["residualMs"] is not None))
+    if (folder / "result-full-targeted.srt").is_file() and (folder / "reference-full.srt").is_file():
+        compare_full(folder, corrected, case)
     return not problems
+
+
+def within(cues: list[subs.Cue], reference_starts: list[int], tolerance_ms: int = 750) -> float:
+    """Share of cues that start within tolerance_ms of a reference cue."""
+    near = 0
+    for cue in cues:
+        i = bisect.bisect_left(reference_starts, cue.start)
+        near += any(0 <= k < len(reference_starts) and abs(reference_starts[k] - cue.start) <= tolerance_ms
+                    for k in (i - 1, i))
+    return near / len(cues) if cues else 0.0
+
+
+def compare_full(folder: Path, corrected: list[subs.Cue], case: dict) -> None:
+    """Compare with the full analysis read through the index (same candidate, same video)."""
+    full = subs.load_srt(folder / "result-full-targeted.srt")
+    starts = sorted(c.start for c in subs.load_srt(folder / "reference-full.srt"))
+    edges = case.get("compareRegionsMin") or [0, 10_000]
+    print("  vs complet ciblé, répliques à moins de 750 ms d'une réplique de référence :")
+    for low, high in zip(edges, edges[1:]):
+        def part(cues):
+            return [c for c in cues if low * 60_000 <= c.start < high * 60_000]
+        print(f"    {low}-{high} min : ce mode {within(part(corrected), starts):.0%}"
+              f" ({len(part(corrected))}), complet ciblé {within(part(full), starts):.0%} ({len(part(full))})")
+    print(f"    total : ce mode {within(corrected, starts):.0%}, complet ciblé {within(full, starts):.0%}")
+    by_text: dict[str, list[int]] = {}
+    for cue in full:
+        by_text.setdefault(cue.text, []).append(cue.start)
+    gaps = []
+    for cue in corrected:
+        same = by_text.get(cue.text)
+        if same:
+            gaps.append(abs(cue.start - same.pop(0)))
+    if gaps:
+        gaps.sort()
+        print(f"    écart au complet ciblé : médiane {statistics.median(gaps):.0f} ms, P90 {gaps[int(0.9 * len(gaps))]} ms,"
+              f" > 750 ms {sum(g > 750 for g in gaps)}/{len(gaps)}")
 
 
 def main() -> int:
