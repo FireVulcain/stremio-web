@@ -23,7 +23,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("video", help="fichier vidéo local ou URL http(s)")
     parser.add_argument("subtitle", type=Path, help="sous-titre à corriger (srt, ass, vtt)")
     parser.add_argument("-o", "--output", type=Path, help="fichier SRT corrigé (défaut : <sous-titre>.sync.srt)")
-    parser.add_argument("--mode", choices=["samples", "window", "full"], default=None)
+    parser.add_argument("--mode", choices=["auto", "samples", "window", "full"], default=None)
     parser.add_argument("--sample-minutes", type=float)
     parser.add_argument("--sample-positions", help="ex. 0.05,0.48,0.85")
     parser.add_argument("--window-minutes", type=float)

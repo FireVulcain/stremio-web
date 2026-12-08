@@ -99,6 +99,7 @@ class ProbeResult:
     subtitles: list[SubtitleTrack]
     has_audio: bool
     read: ReadStats
+    size_bytes: int | None = None
 
 
 def _input_args(source: str, allow_file: bool) -> list[str]:
@@ -171,6 +172,7 @@ def probe(settings: Settings, source: str, allow_file: bool = False) -> ProbeRes
         subtitles=subtitles,
         has_audio=has_audio,
         read=read_stats(result),
+        size_bytes=int(data["format"]["size"]) if data.get("format", {}).get("size") else None,
     )
 
 

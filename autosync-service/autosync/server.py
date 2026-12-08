@@ -56,12 +56,13 @@ class Job:
     lock_key: str = ""  # key used to deduplicate identical running jobs
     status: str = "queued"  # queued, running, done, error
     step: str = "En attente"
+    stage: str | None = None  # current analysis: samples-2, samples-4, window, full
     error: str | None = None
     report: dict | None = None
     created: float = field(default_factory=time.time)
 
     def to_dict(self, base_url: str) -> dict:
-        data = {"jobId": self.id, "status": self.status, "step": self.step}
+        data = {"jobId": self.id, "status": self.status, "step": self.step, "stage": self.stage}
         if self.error:
             data["error"] = self.error
         if self.report is not None:
@@ -250,8 +251,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 job.status = "running"
                 job_log.info("start: mode %s", request.mode)
 
-                def progress(step: str) -> None:
+                def progress(step: str, stage: str | None = None) -> None:
                     job.step = step
+                    if stage:
+                        job.stage = stage
                     job_log.info("step: %s", step)
 
                 if subtitle_url:

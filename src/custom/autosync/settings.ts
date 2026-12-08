@@ -1,17 +1,19 @@
 // Fork addition: subtitle sync with the local alass service. See CUSTOM.md.
 
-export type AlassMode = 'samples' | 'window' | 'full';
+export type AlassMode = 'auto' | 'samples' | 'window' | 'full';
 
-export const MODES: AlassMode[] = ['samples', 'window', 'full'];
+export const MODES: AlassMode[] = ['auto', 'samples', 'window', 'full'];
 
 export const MODE_LABELS: Record<AlassMode, string> = {
+    auto: 'Auto',
     samples: '3 extraits',
     window: 'Début',
     full: 'Complet',
 };
 
 export const MODE_TITLES: Record<AlassMode, string> = {
-    samples: 'Analyse rapide : 3 extraits (début, milieu, fin)',
+    auto: 'Extraits, puis analyse complète si une coupure est détectée ou si le résultat est peu fiable',
+    samples: 'Analyse rapide : 3 extraits (début, milieu, fin), élargis si besoin',
     window: 'Analyse des premières minutes seulement',
     full: 'Analyse complète : lit tout le fichier, gère les coupures',
 };
@@ -40,7 +42,7 @@ export const loadSettings = () => {
     const stored = read();
     return {
         serviceUrl: (typeof stored.serviceUrl === 'string' && stored.serviceUrl) || DEFAULT_SERVICE_URL,
-        mode: stored.mode && MODES.includes(stored.mode) ? stored.mode : 'samples' as AlassMode,
+        mode: stored.mode && MODES.includes(stored.mode) ? stored.mode : 'auto' as AlassMode,
         sampleMinutes: typeof stored.sampleMinutes === 'number' ? stored.sampleMinutes : undefined,
         windowMinutes: typeof stored.windowMinutes === 'number' ? stored.windowMinutes : undefined,
     };

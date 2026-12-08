@@ -27,9 +27,21 @@ Le résultat est un SRT servi sur `/result/<clé>.srt`.
 
 | Mode | Référence lue | alass | Usage |
 | --- | --- | --- | --- |
-| `samples` (défaut) | 3 fenêtres de 4 min à 5 %, 48 % et 85 % de la vidéo, avec seek | sans coupures, détection du framerate | meilleur compromis données/précision sur les flux distants |
+| `auto` (défaut) | comme `samples`, puis toute la piste si une coupure apparaît ou si les extraits sont peu fiables | selon l'étape | usage courant |
+| `samples` | 3 fenêtres de 2 min à 5 %, 48 % et 85 % de la vidéo, élargies à 4 min si besoin | sans coupures, détection du framerate | analyse rapide seule |
 | `window` | les 15 premières minutes | sans coupures, détection du framerate | flux où le seek ne marche pas |
 | `full` | toute la piste | avec coupures | montages différents ; lit tout le fichier |
+
+Les extraits sont jugés peu fiables quand une fenêtre a moins de 8 répliques de
+référence (ou moins de 25 en tout), quand les fenêtres donnent des décalages
+différents de plus de 400 ms (coupure probable), ou quand les répliques
+correspondent mal. En `auto`, l'analyse complète n'est pas lancée d'office si le
+fichier dépasse `auto_full_max_bytes` (8 Go par défaut) : le toast la propose avec
+la taille à lire. Chaque étape s'affiche dans un toast.
+
+Les répliques de plus de 15 s (génériques de release, panneaux) sont exclues du
+calage : alass les prendrait pour de la parole. Elles reçoivent la correction de
+leur voisine.
 
 En modes `samples` et `window`, la référence ne couvre que les fenêtres, mais le
 candidat est complet : alass trouve un seul décalage et un seul ratio pour tout le

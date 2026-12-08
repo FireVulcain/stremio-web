@@ -31,8 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from autosync import media  # noqa: E402
 from autosync.config import load_settings  # noqa: E402
-from autosync.pipeline import (SyncRequest, VideoSource, _plan_windows, _to_player_time,  # noqa: E402
-                               run_sync, summary)
+from autosync.pipeline import SyncRequest, VideoSource, _to_player_time, run_sync, summary  # noqa: E402
 from autosync.subs import Cue, load_srt, parse_srt, save_srt  # noqa: E402
 
 MIB = 1048576
@@ -99,7 +98,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("url")
     parser.add_argument("--name", help="dossier de sortie (défaut : hash de l'URL)")
-    parser.add_argument("--modes", default="samples,window,full")
+    parser.add_argument("--modes", default="auto,samples,samples4,window,full")
     parser.add_argument("--truth-lang", default="fre")
     args = parser.parse_args()
 
@@ -109,7 +108,7 @@ def main() -> int:
     out = settings.data_path / "real-tests" / slug
     (out / "variants").mkdir(parents=True, exist_ok=True)
     (out / "results").mkdir(parents=True, exist_ok=True)
-    report: dict = {"name": slug, "modes": {}, "runs": []}
+    report: dict = {"name": slug, "runs": []}
 
     # 1. Probe and pick the ground truth track.
     probe = media.probe(settings, args.url)
@@ -154,25 +153,20 @@ def main() -> int:
         print(f"truth: track {track.index}, {len(truth)} cues, read {stats.bytes / MIB:.1f} MiB"
               f" in {time.monotonic() - started:.0f} s")
     report["truthCues"] = len(truth)
+    report["truthLang"] = args.truth_lang
 
-    # 3. Cost of opening and seeking, per window, without reading the window.
-    for mode in modes:
-        request = SyncRequest(video=VideoSource(url=args.url, key="probe-only"), subtitle=b"", mode=mode)
-        request.resolved(settings)
-        windows = _plan_windows(mode, probe.duration_ms, request)
-        seeks = []
-        for start_ms, _ in windows or []:
-            seeks.append(open_seek_bytes(settings, args.url, (start_ms + probe.start_ms) / 1000))
-        report["modes"][mode] = {"windows": windows, "openSeekBytes": seeks}
-
-    # 4. Sync every variant in every mode, the French track excluded from the reference.
+    # 3. Sync every variant in every mode, the truth language excluded from the reference.
+    # "samples4" is the samples mode with fixed 4 min windows, to compare with the adaptive one.
     video = VideoSource(url=args.url, key=f"real:{hashlib.sha256(args.url.encode()).hexdigest()[:16]}")
     reference_cache = out / "references"
+    stage_reads: dict[str, dict] = report.setdefault("stageReads", {})
     for name, (cues, description) in variants(truth, probe.duration_ms or truth[-1].end).items():
         path = out / "variants" / f"{name}.srt"
         save_srt(cues, path)
         for mode in modes:
-            request = SyncRequest(video=video, subtitle=path.read_bytes(), subtitle_name=path.name, mode=mode,
+            request = SyncRequest(video=video, subtitle=path.read_bytes(), subtitle_name=path.name,
+                                  mode="samples" if mode == "samples4" else mode,
+                                  sample_minutes=4.0 if mode == "samples4" else None,
                                   exclude_reference_languages=[args.truth_lang])
             with tempfile.TemporaryDirectory() as tmp:
                 started = time.monotonic()
@@ -180,16 +174,20 @@ def main() -> int:
                 elapsed = time.monotonic() - started
             (out / "results" / f"{name}.{mode}.srt").write_text(srt, encoding="utf-8")
             measured = errors(truth, parse_srt(srt))
-            read = result["read"]
-            if not read.get("cached"):
-                report["modes"][mode]["read"] = read
-            run = {"variant": name, "degradation": description, "mode": mode, "summary": summary(result),
-                   "warnings": result["warnings"], "error": measured, "seconds": round(elapsed, 1),
-                   "referenceCached": bool(read.get("cached"))}
+            for stage in result["stages"]:
+                if not stage["read"].get("cached") and stage["name"] not in stage_reads:
+                    windows = [(w["startMs"], w["durationMs"]) for w in stage["windows"] or []]
+                    seek = sum(open_seek_bytes(settings, args.url, (w[0] + probe.start_ms) / 1000) for w in windows)
+                    stage_reads[stage["name"]] = {**stage["read"], "openSeekBytes": seek, "windows": windows}
+            stages = [stage["name"] for stage in result["stages"]]
+            cost = sum(stage_reads.get(stage, {}).get("bytes", 0) for stage in stages)
+            run = {"variant": name, "degradation": description, "mode": mode, "stages": stages,
+                   "readBytes": cost, "summary": summary(result), "warnings": result["warnings"],
+                   "error": measured, "seconds": round(elapsed, 1)}
             report["runs"].append(run)
             print(f"{name:7s} {mode:8s} median {measured['medianAbsMs']} ms, max {measured['maxAbsMs']} ms,"
-                  f" <=300 ms {measured['within300']:.0%} | {run['summary']} | {elapsed:.0f} s"
-                  f"{' | ' + ' '.join(result['warnings']) if result['warnings'] else ''}")
+                  f" <=300 ms {measured['within300']:.0%} | {'>'.join(stages)} {cost / MIB:.0f} MiB"
+                  f" | {run['summary']}{' | ' + ' '.join(result['warnings']) if result['warnings'] else ''}")
 
     (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     write_markdown(report, out / "report.md")
@@ -201,28 +199,26 @@ def write_markdown(report: dict, path: Path) -> None:
     file = report["file"]
     lines = [f"# {report['name']}", "",
              f"Fichier : {format_size(file['sizeBytes'])} Mio, {file['durationMs'] / 60000:.1f} min, "
-             f"vérité terrain : {report['truthCues']} répliques FR.", ""]
+             f"vérité terrain : {report['truthCues']} répliques ({report['truthLang']}).", ""]
     if "truthExtraction" in report:
         t = report["truthExtraction"]
         lines += [f"Extraction de la vérité terrain : {t['bytes'] / MIB:.1f} Mio lus en {t['seconds']} s.", ""]
-    lines += ["## Volume lu par mode", "",
-              "| Mode | Probe (Mio) | Ouverture + seek (Mio) | Lecture (Mio) | Total (Mio) |",
+    lines += ["## Volume lu par étape", "",
+              "Coût de chaque étape la première fois qu'elle lit la vidéo (ensuite, la référence est en cache).", "",
+              "| Étape | Probe (Mio) | Ouverture + seek (Mio) | Lecture (Mio) | Total (Mio) |",
               "|---|---|---|---|---|"]
-    for mode, info in report["modes"].items():
-        read = info.get("read")
-        if not read:
-            continue
-        seek = sum(info["openSeekBytes"])
+    for stage, read in report["stageReads"].items():
         extract = sum(read["extractBytes"])
-        lines.append(f"| {mode} | {read['probeBytes'] / MIB:.2f} | {seek / MIB:.1f} | "
-                     f"{(extract - seek) / MIB:.1f} | {read['bytes'] / MIB:.1f} |")
-    lines += ["", "## Erreur résiduelle par rapport à la piste FR", "",
-              "| Variante | Mode | Médiane (ms) | P90 (ms) | Max (ms) | <= 300 ms | Toast |",
-              "|---|---|---|---|---|---|---|"]
+        lines.append(f"| {stage} | {read['probeBytes'] / MIB:.2f} | {read['openSeekBytes'] / MIB:.1f} | "
+                     f"{(extract - read['openSeekBytes']) / MIB:.1f} | {read['bytes'] / MIB:.1f} |")
+    lines += ["", "## Erreur résiduelle par rapport à la vérité terrain", "",
+              "| Variante | Mode | Étapes | Lu (Mio) | Médiane (ms) | P90 (ms) | Max (ms) | <= 300 ms | Toast |",
+              "|---|---|---|---|---|---|---|---|---|"]
     for run in report["runs"]:
         e = run["error"]
         toast = run["summary"] + ("".join(f" ({w})" for w in run["warnings"]))
-        lines.append(f"| {run['variant']} ({run['degradation']}) | {run['mode']} | {e['medianAbsMs']} | "
+        lines.append(f"| {run['variant']} ({run['degradation']}) | {run['mode']} | {' > '.join(run['stages'])} | "
+                     f"{run['readBytes'] / MIB:.0f} | {e['medianAbsMs']} | "
                      f"{e['p90AbsMs']} | {e['maxAbsMs']} | {e['within300']:.0%} | {toast} |")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

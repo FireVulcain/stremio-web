@@ -5,6 +5,7 @@ python tests/run_cases.py [MEDIA_DIR] [VIDEO_NAME]
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import tempfile
@@ -46,7 +47,7 @@ def main() -> int:
     print(f"container start_time {start_ms} ms, embedded track shift {shift_ms} ms in player time")
     failures = 0
     for name, truth in expected.items():
-        for mode in ("samples", "window", "full"):
+        for mode in ("auto", "samples", "window", "full"):
             with tempfile.TemporaryDirectory() as workdir:
                 request = SyncRequest(video=video, subtitle=(media / f"{name}.srt").read_bytes(), mode=mode)
                 report, _ = run_sync(settings, request, Path(workdir), Path(workdir) / "refs")
@@ -57,7 +58,7 @@ def main() -> int:
             main_offset = correction["offsetMs"]
             expected_offset = truth["offsetMs"] + shift_ms
             if "splitAtMs" in truth:
-                if mode == "full":
+                if mode in ("full", "auto"):
                     if correction["splits"] < 1:
                         problems.append("cut not found")
                     # The first segment carries the starting offset.
@@ -69,10 +70,24 @@ def main() -> int:
                 # window mode: the cut is after the window, nothing to detect.
             if abs(main_offset - expected_offset) > OFFSET_TOLERANCE_MS:
                 problems.append(f"offset {main_offset} != {expected_offset}")
+            stages = [stage["name"] for stage in report["stages"]]
+            if mode == "auto":
+                expected_stages = ["samples-2", "samples-4", "full"] if "splitAtMs" in truth else ["samples-2"]
+                if stages != expected_stages:
+                    problems.append(f"stages {stages} != {expected_stages}")
             status = "OK  " if not problems else "FAIL"
             failures += bool(problems)
             print(f"{status} {name:10s} {mode:8s} {summary(report)} | warnings={len(report['warnings'])} "
-                  f"| {report['elapsedS']} s {'; '.join(problems)}")
+                  f"| {'>'.join(stages)} | {report['read']['bytes'] / 1048576:.1f} MiB | {report['elapsedS']} s {'; '.join(problems)}")
+    # Size guard: above auto_full_max_bytes, auto proposes the full analysis instead.
+    guarded = dataclasses.replace(settings, auto_full_max_bytes=1_000_000)
+    with tempfile.TemporaryDirectory() as workdir:
+        request = SyncRequest(video=video, subtitle=(media / "cut.srt").read_bytes(), mode="auto")
+        report, _ = run_sync(guarded, request, Path(workdir), Path(workdir) / "refs")
+    stages = [stage["name"] for stage in report["stages"]]
+    guard_ok = "full" not in stages and any("mode Complet" in w for w in report["warnings"])
+    failures += not guard_ok
+    print(f"{'OK  ' if guard_ok else 'FAIL'} size guard: {'>'.join(stages)} | {report['warnings']}")
     print("all passed" if failures == 0 else f"{failures} failure(s)")
     return 1 if failures else 0
 

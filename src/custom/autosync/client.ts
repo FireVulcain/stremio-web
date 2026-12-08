@@ -19,6 +19,8 @@ export type SyncPayload = {
 
 export type SyncReport = {
     mode: AlassMode,
+    stage: string,
+    stageLabel: string,
     method: 'subtitles' | 'audio',
     correction: {
         ratio: number,
@@ -35,6 +37,8 @@ export type Job = {
     jobId: string,
     status: 'queued' | 'running' | 'done' | 'error',
     step: string,
+    // Current analysis: samples-2, samples-4, window or full.
+    stage?: string | null,
     error?: string,
     result?: {
         summary: string,
@@ -106,11 +110,11 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
     }, { once: true });
 });
 
-export const waitForJob = async (base: string, job: Job, onStep: (step: string) => void, signal?: AbortSignal): Promise<Job> => {
+export const waitForJob = async (base: string, job: Job, onStep: (step: string, stage: string | null) => void, signal?: AbortSignal): Promise<Job> => {
     const deadline = Date.now() + JOB_TIMEOUT_MS;
     let current = job;
     while (current.status === 'queued' || current.status === 'running') {
-        onStep(current.step);
+        onStep(current.step, current.stage ?? null);
         if (Date.now() > deadline) {
             throw new ServiceError('La synchro prend trop de temps.');
         }

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 SERVICE_DIR = Path(__file__).resolve().parent.parent
-VERSION = "2"
+VERSION = "3"
 
 # The service only ever listens on the loopback interface. This is not a setting.
 HOST = "127.0.0.1"
@@ -45,13 +45,18 @@ class Settings:
     ])
     data_dir: str = str(SERVICE_DIR / "data")
 
-    # Sampling mode: several short windows spread over the video.
-    sample_minutes: float = 4.0
+    # Sampling mode: several short windows spread over the video. The first
+    # length is tried first; the next ones only when the result is not
+    # trustworthy (too few reference cues, windows that disagree).
+    sample_minutes_steps: list[float] = field(default_factory=lambda: [2.0, 4.0])
     # Where each window starts, as a fraction of the video duration.
     sample_positions: list[float] = field(default_factory=lambda: [0.05, 0.48, 0.85])
     # Single window mode: the first N minutes.
     window_minutes: float = 15.0
-    default_mode: str = "samples"
+    default_mode: str = "auto"
+    # auto mode: above this file size, no automatic switch to the full analysis
+    # (the toast proposes it, with the size).
+    auto_full_max_bytes: int = 8_000_000_000
 
     max_concurrent_jobs: int = 2
     max_queued_jobs: int = 8

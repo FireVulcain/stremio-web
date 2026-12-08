@@ -153,7 +153,22 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 mode === 'window' ? { windowMinutes: settings.windowMinutes } : undefined;
             const started = await startSync(settings.serviceUrl, { video: target, subtitle: candidate, mode, options }, controller.signal);
             setServiceUp(true);
-            const job: Job = await waitForJob(settings.serviceUrl, started, setStep, controller.signal);
+            // One toast per analysis stage (extraits, extraits élargis, analyse complète).
+            let lastStage: string | null = null;
+            const onStep = (current: string, stage: string | null) => {
+                setStep(current);
+                if (stage && stage !== lastStage) {
+                    const first = lastStage === null;
+                    lastStage = stage;
+                    toast.show({
+                        type: 'info',
+                        title: 'Synchro auto (alass)',
+                        message: `${first ? 'Étape' : 'Étape suivante'} : ${current.split(' : ')[0]}`,
+                        timeout: 4000,
+                    });
+                }
+            };
+            const job: Job = await waitForJob(settings.serviceUrl, started, onStep, controller.signal);
             if (controller.signal.aborted || !job.result) return;
 
             const key = /\/result\/([0-9a-f]+)\.srt$/.exec(job.result.srtUrl)?.[1] ?? job.jobId;
