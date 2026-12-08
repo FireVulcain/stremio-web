@@ -4,6 +4,7 @@ import { ColorInput, MultiselectMenu, Toggle } from 'stremio/components';
 import { Group, Row } from '../components';
 import SubtitlesPreview from './SubtitlesPreview';
 import usePlayerOptions from './usePlayerOptions';
+import { PersoSettings } from 'stremio/custom/perso'; // fork: perso, see CUSTOM.md
 
 type Props = {
     profile: Profile,
@@ -104,6 +105,7 @@ const Player = ({ profile }: Props) => {
                     <MultiselectMenu className={'multiselect'} portal={true} {...playInExternalPlayerSelect} />
                 </Row>
             </Group>
+            <PersoSettings />{/* fork: perso, see CUSTOM.md */}
         </React.Fragment>
     );
 };
