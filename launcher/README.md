@@ -89,11 +89,32 @@ En cas d'échec :
 
 Dans les deux cas, la version installée reste utilisée.
 
+Le journal a une ligne par vérification :
+
+- `found in the release (commit …, built …)` : la version proposée ;
+- `SHA-256 OK (…)` ou `SHA-256 KO: webui.zip is …, version.json says …` ;
+- `attestation OK for webui.zip: workflow …, commit …, trigger …, run …` (puis
+  pour `version.json`), ou `attestation KO for … : <raison>` ;
+- à chaque démarrage, `web UI loaded: <version>, commit …, built …; verified at
+  install …: SHA-256 OK (…), attestation OK (…)`, lu dans `verified.json` du
+  dossier de la version. Une UI installée par un launcher plus ancien n'a pas ce
+  fichier : la ligne le dit.
+
+Deux commits différents peuvent apparaître :
+
+- le commit attesté (`attestation OK … commit`) est celui de la branche au
+  lancement de l'Action, avant son rebase sur upstream ;
+- le commit de l'UI (`web UI loaded … commit`) est le commit rebasé, celui qui
+  a été construit. Il vient de `version.json`, lui-même attesté.
+
 ## Le service se met à jour à la main
 
 L'UI se met à jour seule à chaque démarrage, le service non. Pour le mettre à
-jour : `update-service.ps1` (voir plus bas). Il fait un `git pull` de la
-branche `autosync`, puis réinstalle les dépendances épinglées
+jour : `update-service.ps1` (voir plus bas). La branche `autosync` est rebasée
+chaque jour sur upstream et poussée en force : le script ne fait donc pas de
+`git pull`. Il récupère la branche et y aligne `app\` (`git fetch` puis
+`git reset --hard`), en refusant s'il y a des modifications locales dans `app\`.
+Ensuite il réinstalle les dépendances épinglées
 (`autosync-service\requirements.lock`, avec leurs empreintes).
 
 ## Fichiers

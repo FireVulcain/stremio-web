@@ -16,9 +16,16 @@ if (-not (Test-Path (Join-Path $App '.git')) -or -not (Test-Path $VenvPython)) {
 $Running = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -match 'autosync\.launcher' }
 if ($Running) { throw ('Stremio Autosync tourne encore (PID ' + (($Running | ForEach-Object ProcessId) -join ', ') + ') : ferme Stremio, puis relance.') }
 
+# The branch is rebased on upstream every day and force-pushed: no pull, a reset to
+# the fetched branch. app\ is a deployment copy, so local changes are refused.
+$Dirty = (& git -C $App status --porcelain --untracked-files=no) -join "`n"
+if ($Dirty) { throw "Modifications locales dans $App : annule-les (git -C `"$App`" checkout -- .), puis relance.`n$Dirty" }
+$Branch = (& git -C $App rev-parse --abbrev-ref HEAD) -join ''
 $Before = (& git -C $App rev-parse --short HEAD) -join ''
-& git -C $App pull --ff-only --quiet
-if ($LASTEXITCODE -ne 0) { throw 'git pull a echoue (modifications locales dans app\ ?).' }
+& git -C $App fetch --quiet origin $Branch
+if ($LASTEXITCODE -ne 0) { throw "git fetch a echoue (connexion ?)." }
+& git -C $App reset --quiet --hard FETCH_HEAD
+if ($LASTEXITCODE -ne 0) { throw 'git reset a echoue.' }
 $After = (& git -C $App rev-parse --short HEAD) -join ''
 & $VenvPython -m pip install --disable-pip-version-check --quiet --require-hashes --only-binary=:all: -r (Join-Path $ServiceDir 'requirements.lock')
 if ($LASTEXITCODE -ne 0) { throw 'Installation des dependances Python echouee.' }
@@ -27,5 +34,5 @@ try { $Api = (& $VenvPython -c 'from autosync.config import API_VERSION, VERSION
 if ($Before -eq $After) { Write-Host "Service deja a jour ($After, $Api)." -ForegroundColor Green }
 else {
     Write-Host "Service mis a jour : $Before -> $After ($Api)." -ForegroundColor Green
-    & git -C $App log --format='  %h %s' "$Before..$After" -- autosync-service launcher
+    & git -C $App log -n 15 --format='  %h %s' "$Before..$After" -- autosync-service launcher
 }

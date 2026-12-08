@@ -283,6 +283,7 @@ class Launcher:
 
     def check_api(self, ui_root: Path) -> None:
         from . import uiupdate
+        log.info("%s", uiupdate.loaded_description(ui_root))
         needed = uiupdate.ui_api_version(ui_root)
         log.info("web UI %s needs service API %s; service API %d", ui_root.name,
                  needed if needed is not None else "?", API_VERSION)

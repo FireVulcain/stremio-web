@@ -29,6 +29,7 @@ import urllib.request
 import uuid
 import zipfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
@@ -102,11 +103,27 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def gh_verify(gh: str | None, file: Path, bundle: Path) -> None:
+def attested_identity(output: bytes) -> dict:
+    """Who signed, from `gh attestation verify --format json`: workflow, commit, run."""
+    try:
+        certificate = json.loads(output.decode("utf-8"))[0]["verificationResult"]["signature"]["certificate"]
+    except (ValueError, LookupError, TypeError, UnicodeDecodeError):
+        return {}
+    return {
+        "workflow": certificate.get("buildSignerURI"),
+        "commit": certificate.get("sourceRepositoryDigest"),
+        "ref": certificate.get("sourceRepositoryRef"),
+        "trigger": certificate.get("buildTrigger"),
+        "run": certificate.get("runInvocationURI"),
+    }
+
+
+def gh_verify(gh: str | None, file: Path, bundle: Path) -> dict:
+    """Checks the attestation of file; returns the attested identity (attested_identity)."""
     if not gh:
         raise VerificationError("gh (GitHub CLI) introuvable : attestation impossible à vérifier")
     args = [gh, "attestation", "verify", str(file), "--bundle", str(bundle), "--repo", REPO,
-            "--signer-workflow", SIGNER_WORKFLOW]
+            "--signer-workflow", SIGNER_WORKFLOW, "--format", "json"]
     env = {**os.environ, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1"}
     try:
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=120,
@@ -116,6 +133,12 @@ def gh_verify(gh: str | None, file: Path, bundle: Path) -> None:
     if result.returncode != 0:
         tail = result.stderr.decode("utf-8", "replace").strip().splitlines()[-2:]
         raise VerificationError(f"attestation refusée pour {file.name} : {' | '.join(tail)}")
+    return attested_identity(result.stdout)
+
+
+def describe_identity(identity: dict) -> str:
+    return (f"workflow {identity.get('workflow') or '?'}, commit {identity.get('commit') or '?'}, "
+            f"trigger {identity.get('trigger') or '?'}, run {identity.get('run') or '?'}")
 
 
 def safe_extract(archive: Path, dest: Path) -> None:
@@ -184,7 +207,7 @@ def prune(webui: Path, keep: int = KEEP_VERSIONS) -> None:
 
 def update(webui: Path, gh: str | None,
            fetch: Callable[[str, Path, int], None] = http_fetch,
-           verify: Callable[[str | None, Path, Path], None] = gh_verify,
+           verify: Callable[[str | None, Path, Path], dict | None] = gh_verify,
            base_url: str = RELEASE_URL) -> UpdateResult:
     webui.mkdir(parents=True, exist_ok=True)
     installed = current_version(webui)
@@ -198,14 +221,27 @@ def update(webui: Path, gh: str | None,
             return UpdateResult("up-to-date", installed)
         for name in ("webui.zip", "attestation.sigstore.json"):
             fetch(base_url + name, work / name, MAX_SIZES[name])
+        log.info("web UI %s found in the release (commit %s, built %s)", version, info.get("commit", "?"),
+                 info.get("builtAt", "?"))
         digest = sha256_file(work / "webui.zip")
         if digest != info["sha256"]:
+            log.error("web UI %s: SHA-256 KO: webui.zip is %s, version.json says %s", version, digest, info["sha256"])
             raise VerificationError(f"empreinte SHA-256 de webui.zip inattendue ({digest}, attendue {info['sha256']})")
-        verify(gh, work / "webui.zip", work / "attestation.sigstore.json")
-        verify(gh, work / "version.json", work / "attestation.sigstore.json")
+        log.info("web UI %s: SHA-256 OK (%s)", version, digest)
+        attested = {}
+        for name in ("webui.zip", "version.json"):
+            try:
+                attested[name] = verify(gh, work / name, work / "attestation.sigstore.json") or {}
+            except VerificationError as error:
+                log.error("web UI %s: attestation KO for %s: %s", version, name, error)
+                raise
+            log.info("web UI %s: attestation OK for %s: %s", version, name, describe_identity(attested[name]))
         extracted = work / "ui"
         safe_extract(work / "webui.zip", extracted)
         shutil.copyfile(work / "version.json", extracted / "version.json")
+        record = {"sha256": digest, "attestation": attested["webui.zip"],
+                  "verifiedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        (extracted / "verified.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
         target = webui / version
         if target.exists():
             shutil.rmtree(target)
@@ -219,6 +255,21 @@ def update(webui: Path, gh: str | None,
         return UpdateResult("verification-failed", installed, str(error))
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def loaded_description(root: Path) -> str:
+    """The UI about to be served: version, commit, and how it was verified at install."""
+    try:
+        info = json.loads((root / "version.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        info = {}
+    text = f"web UI loaded: {root.name}, commit {info.get('commit', '?')}, built {info.get('builtAt', '?')}"
+    try:
+        record = json.loads((root / "verified.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return text + "; no verification record (installed by an older launcher)"
+    return (text + f"; verified at install {record.get('verifiedAt', '?')}: SHA-256 OK ({record.get('sha256', '?')}), "
+            f"attestation OK ({describe_identity(record.get('attestation') or {})})")
 
 
 def ui_api_version(root: Path) -> int | None:
