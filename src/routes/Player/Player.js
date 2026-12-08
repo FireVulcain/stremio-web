@@ -40,7 +40,7 @@ const useVideo = require('./useVideo');
 const { default: useAudio } = require('./useAudio');
 const { default: useSubtitles } = require('./useSubtitles');
 const { useAlassSync } = require('stremio/custom/autosync'); // fork: alass sync, see CUSTOM.md
-const { usePersoVideo, usePersoSpeedKeys, SpeedOsd } = require('stremio/custom/perso'); // fork: perso, see CUSTOM.md
+const { usePersoVideo, usePersoAudio, usePersoSpeedKeys, SpeedOsd } = require('stremio/custom/perso'); // fork: perso, see CUSTOM.md
 const styles = require('./styles');
 const Video = require('./Video');
 const { default: Indicator } = require('./Indicator/Indicator');
@@ -85,6 +85,7 @@ const Player = () => {
         player.selected?.stream.url?.startsWith('magnet:') === true;
     const streamingServerOffline = streamingServer.settings?.type === 'Err';
     const video = usePersoVideo(useVideo(), player.streamState?.videoScale); // fork: perso, see CUSTOM.md
+    usePersoAudio(video, settings); // fork: perso, see CUSTOM.md
     const videoLoading = video.state.buffering || !video.state.loaded;
     const loadingStatisticsEnabled = settings.playerLoadingStatistics === true;
     const statistics = useStatistics(player, streamingServer, loadingStatisticsEnabled && videoLoading ? 1000 : 5000);
