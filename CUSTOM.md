@@ -7,7 +7,9 @@ Supporter.
 
 Il ajoute aussi des réglages perso du lecteur de la coquille (mpv) : vitesse
 qui suit mpv et démarre à celle de `mpv.conf`, menu vitesse au pas de 0,1,
-raccourcis D/S et [/] à ±0,1, zoom « Recadré » par défaut. Voir « Chantier perso » plus bas.
+raccourcis D/S et [/] à ±0,1, zoom « Recadré » par défaut, et le choix
+automatique de la piste audio (jamais de doublage russe ou ukrainien). Voir
+« Chantier perso » et « Chantier perso 2 » plus bas.
 
 La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 
@@ -17,7 +19,7 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 - `.github/workflows/autosync-release.yml` : rebase quotidien, build et release `latest`.
 - `tests/autosyncSession.test.js` : partiel puis final (voir `syncSession.ts`).
 - `tests/autosyncUiLog.test.js` : journal des événements de l'UI (voir `uiLog.ts`).
-- `tests/autosyncPerso.test.js` : vitesse (pas, bornes, arrondi, format, raccourcis du menu, vitesse de départ) et réglages perso (voir `src/custom/perso/`).
+- `tests/autosyncPerso.test.js` : vitesse (pas, bornes, arrondi, format, raccourcis du menu, vitesse de départ), réglages perso et choix de la piste audio, dont une piste russe étiquetée « und » au titre en cyrillique (voir `src/custom/perso/`).
 - `autosync-service/` : service Python local (ffmpeg + alass). Voir son README.
   Il contient aussi le launcher Windows (`autosync/launcher.py`, `winsys.py`,
   `uiupdate.py`, `uiserver.py`) : un seul processus Python sert le service et
@@ -30,7 +32,7 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
   - `syncSession.ts` : la logique, sans React, de ce qui est ajouté, sélectionné et listé (le final remplace toujours le partiel, un partiel arrivé après la fin du job est ignoré). Testée par `tests/autosyncSession.test.js` (le test transpile le TypeScript avec le `typescript` du projet, sans config jest).
   - `AlassSync.tsx`, `AlassSync.less` : bouton "Synchro auto (alass)" et sélecteur de mode.
   - `client.ts` : appels au service (`/health` avec contrôle de `apiVersion`, `/sync`, `/jobs`, `/jobs/<id>/position`, `/ui-log`), lecture du sous-titre candidat.
-  - `uiLog.ts` : journal des événements de synchro de l'UI (clic, partiel reçu/appliqué/ignoré, final reçu/appliqué/non sélectionné, piste sélectionnée, choix manuel, saut pendant le calcul, erreur, annulation), avec l'id du job et l'heure. Envoyé par lots (500 ms ou 20 événements) à `POST /ui-log`, que le service écrit dans `service.log`. Jamais d'URL ni de texte de sous-titre : des types, des nombres et nos propres messages, URL masquées. Un échec d'envoi est ignoré.
+  - `uiLog.ts` : journal des événements de synchro de l'UI (clic, partiel reçu/appliqué/ignoré, final reçu/appliqué/non sélectionné, piste sélectionnée, choix manuel, saut pendant le calcul, erreur, annulation), avec l'id du job et l'heure, plus l'événement perso `audio-selected` (piste audio choisie). Envoyé par lots (500 ms ou 20 événements) à `POST /ui-log`, que le service écrit dans `service.log`. Jamais d'URL ni de texte de sous-titre : des types, des nombres et nos propres messages, URL masquées. Un échec d'envoi est ignoré.
   - `srtTiming.ts` : compare les horodatages de chaque nouveau résultat à ceux du dernier appliqué (pas de rechargement s'ils sont identiques à 50 ms près).
   - `resolveVideo.ts` : recalcule l'URL réellement lue par le player (stremio-video ne l'expose pas).
   - `settings.ts` : URL du service, mode et `interimDelayMs`, dans `localStorage` (clé `autosyncAlass`).
@@ -40,8 +42,11 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
   - `usePersoSpeedKeys.ts` : raccourci `persoSpeed` (S et [ = -0,1, D et ] = +0,1) et état de l'indicateur (2 s).
   - `SpeedOsd.tsx`, `SpeedOsd.less` : indicateur « Vitesse 1,5x ».
   - `SpeedMenu.tsx`, `SpeedMenu.less` : menu vitesse, mêmes props que celui d'upstream. De haut en bas : la vitesse entre deux boutons − et + (±0,1, dans le style du `Stepper` du menu sous-titres), le curseur (0,5 à 3, pas de 0,1), une ligne 1x, 1,25x, 1,5x, 2x et « Défaut 1,4x » (vitesse de départ relevée, mise en avant quand elle est active, absente tant qu'elle n'est pas connue).
-  - `settings.ts` : zoom par défaut (`contain`, `cover`, `fill` ; `cover` par défaut) dans `localStorage` (clé `autosyncPerso`).
-  - `PersoSettings.tsx` : groupe « Autosync / perso » de Paramètres > Lecteur (zoom par défaut, vitesse de départ relevée).
+  - `settings.ts` : zoom par défaut (`contain`, `cover`, `fill` ; `cover` par défaut) et règles audio (choix automatique, langues exclues, langues préférées, marqueurs de doublage russe) dans `localStorage` (clé `autosyncPerso`).
+  - `PersoSettings.tsx`, `PersoSettings.less` : groupe « Autosync / perso » de Paramètres > Lecteur (zoom par défaut, vitesse de départ relevée, piste audio automatique et ses trois listes).
+  - `audioSelect.ts` : choix de la piste audio, sans React (voir « Chantier perso 2 »).
+  - `usePersoAudio.ts` : applique ce choix à chaque chargement, une fois, après celui de Stremio.
+  - `persoLog.ts` : le journal de l'UI (`uiLog.ts`) pour les événements perso.
 
 ## Points d'accroche dans les fichiers d'upstream
 
@@ -59,14 +64,16 @@ ou `fork: perso, see CUSTOM.md` (sauf `shortcuts.json`, où le JSON n'en permet 
 
 Les deux `{...subtitlesMenuProps}` existants (panneau et bottom sheet) ne changent pas.
 
-### `src/routes/Player/Player.js` : perso (8 lignes)
+### `src/routes/Player/Player.js` : perso (9 lignes)
 
 1. À la place de `const SpeedMenu = require('./SpeedMenu');` :
    `const { SpeedMenu } = require('stremio/custom/perso');`
 2. Import, après celui de l'alass :
-   `const { usePersoVideo, usePersoSpeedKeys, SpeedOsd } = require('stremio/custom/perso');`
+   `const { usePersoVideo, usePersoAudio, usePersoSpeedKeys, SpeedOsd } = require('stremio/custom/perso');`
 3. `const video = usePersoVideo(useVideo(), player.streamState?.videoScale);`
    (au lieu de `const video = useVideo();`)
+3b. Juste après : `usePersoAudio(video, settings);` (`settings` = `useSettings()`,
+   déclaré plus haut).
 4. Dans `onPlaybackSpeedChanged`, la ligne `streamStateChanged({ playbackSpeed: speed });`
    est remplacée par un commentaire : la vitesse n'est plus gardée dans l'état du flux.
 5. L'effet qui appliquait `player.streamState?.playbackSpeed` au chargement
@@ -118,7 +125,10 @@ Pour le perso : si upstream change les props de `SpeedMenu`, l'`Indicator`, le
 nom d'un raccourci (`speed`, `subtitlesMenu`, `statisticsMenu`) ou les
 événements de la coquille (`mpv-prop-change`, `mpv-event-video-ready`),
 adapter `src/custom/perso/`. Si upstream supprime de lui-même l'effet qui
-applique `playbackSpeed`, le point 5 disparaît.
+applique `playbackSpeed`, le point 5 disparaît. Si upstream change `useAudio.ts`
+(ordre de ses effets, `selectTrack`, `streamState.audioTrack`) ou les réglages
+`audioLanguage`/`secondaryAudioLanguage`, relire « Interaction avec Stremio »
+du chantier perso 2.
 
 ## Action quotidienne (`autosync-release.yml`)
 
@@ -274,5 +284,109 @@ $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--unsafely-treat-insecure-origin-a
 
 Commits sur `autosync` (un par point). Premier test dans la coquille réussi le
 2026-12-08 : vitesse suivie, D/S, J, I, Maj+D, zoom recadré, vitesse de départ
-sur la vidéo suivante. Menu vitesse refait ensuite ; push et Action à la main
-après le second test.
+sur la vidéo suivante. Menu vitesse refait ensuite, second test réussi, poussé ;
+Action lancée à la main : release `6.2.0-autosync.20261208.3`, installée par le
+launcher.
+
+## Chantier perso 2 : piste audio automatique (décembre 2026)
+
+Résumé pour reprendre sans contexte. Code dans `src/custom/perso/`
+(`audioSelect.ts`, `usePersoAudio.ts`, `persoLog.ts`, réglages dans
+`settings.ts` et `PersoSettings.tsx`), un point d'accroche (Player.js, point
+3b), tests dans `tests/autosyncPerso.test.js`.
+
+### Demandé
+
+À chaque chargement d'une vidéo, choisir la piste audio :
+
+1. Liste noire réglable (par défaut `rus`, `ukr`) : jamais une piste de ces langues.
+2. Liste de préférences réglable (vide par défaut) : la première langue de la
+   liste présente l'emporte.
+3. Sinon la première piste hors liste noire.
+4. Toutes en liste noire : le choix de Stremio reste, un message le signale.
+5. Une piste sans langue (« und ») ou à la langue douteuse compte comme russe si
+   son titre contient du cyrillique ou un marqueur de doublage russe (MVO, DVO,
+   AVO, Дубляж, Многоголосый...). Liste de marqueurs réglable.
+6. Un changement de piste à la main est respecté pour la vidéo en cours, et
+   n'est pas repris à la suivante.
+7. Au même moment que la vitesse et le zoom.
+8. Réglages dans Paramètres > Lecteur > « Autosync / perso », stockés en local ;
+   chaque choix écrit dans le journal de l'UI.
+
+### Ordre de choix (`chooseAudioTrack`)
+
+1. Aucune piste audio : rien (`no-tracks`).
+2. Toutes exclues : rien, message « Piste audio » (`all-blacklisted`).
+3. Première langue préférée présente, dans l'ordre de la liste (`preferred`).
+4. Ajout au cahier des charges : la langue audio de Stremio (Paramètres >
+   Lecteur > Audio, puis la seconde), pour que ce réglage garde un sens
+   (`stremio-language`). À retirer de `chooseAudioTrack` si on n'en veut pas.
+5. Première piste hors liste noire, dans l'ordre de mpv (`first-allowed`).
+
+Une langue exclue ne passe jamais, même préférée ou choisie dans Stremio.
+Langues normalisées avec `langs` (comme `src/common/languages.ts`) : `ru`,
+`RUS`, `Russian`, `ru-RU` donnent `rus` ; `fre`/`fra`/`fr` la même. Un code qui
+n'est pas une langue (`und`, `mul`, `zxx`, `qaa`-`qtz`, un nom de codec...) est
+« douteux » : la langue vient alors du titre. Lettres propres à l'ukrainien
+(і, ї, є, ґ) : `ukr` ; autre cyrillique ou marqueur (mot entier, casse
+ignorée) : `rus` ; sinon piste autorisée. Une vraie langue n'est jamais remise
+en cause par le titre (`eng` « Английский » reste anglais).
+
+### Pistes lues brutes
+
+ShellVideo construit ses pistes depuis la `track-list` de mpv mais met
+`lang: 'TrackN'` et un libellé vide quand la langue manque : le titre est
+perdu. `usePersoAudio` lit donc la `track-list` brute dans les événements
+`mpv-prop-change` de la coquille. L'id Stremio d'une piste est `EMBEDDED_` +
+l'id mpv ; `setAudioTrack` envoie `aid`.
+
+### Moment du choix
+
+Même déclencheur que la vitesse et le zoom : `mpv-event-video-ready`
+(`ready: false`) arme le choix (ou un nouveau `path` pour une coquille sans cet
+événement). Le choix se fait sur la première `track-list` contenant de l'audio
+qui suit, une seule fois par chargement.
+
+### Interaction avec Stremio (`useAudio.ts`)
+
+- Stremio choisit aussi, sur les mêmes pistes : la piste gardée dans l'état du
+  flux (`streamState.audioTrack`, que le core reporte à l'épisode suivant),
+  sinon `audioLanguage`, sinon `secondaryAudioLanguage`. Il retient la piste
+  appliquée et ne la renvoie pas tant qu'elle ne change pas.
+- ShellVideo annonce ses pistes en synchrone dans le même événement
+  `track-list`. L'effet de Stremio et celui du fork tombent donc dans le même
+  rendu ; le fork envoie son choix dans un `setTimeout(0)`, après celui de
+  Stremio, et gagne. Quand mpv annonce le nouvel `aid`, Stremio retrouve la
+  même piste qu'avant et ne renvoie rien.
+- Choix à la main (menu audio) : `selectTrack` de Stremio verrouille son choix
+  automatique jusqu'au flux suivant et écrit `streamState.audioTrack`. Le fork
+  ne choisit qu'une fois par chargement : le choix à la main tient. À la vidéo
+  suivante, Stremio réapplique la piste gardée puis le fork repasse derrière :
+  rien n'est repris. Le fork n'écrit jamais l'état du flux.
+- Interrupteur « Piste audio automatique » coupé : seul Stremio choisit, comme
+  avant le fork.
+
+### Journal
+
+Événement `audio-selected` dans le journal de l'UI (`POST /ui-log`, écrit dans
+`service.log`) : `reason`, `why` (en français), `chosen` (`2:jpn`), `language`,
+`tracks` (`1:jpn Japanese | 2:rus? Многоголосый… [x]` : `?` = langue déduite du
+titre, `[x]` = exclue), `count`, `blacklist`, `preferred`, `stremio`.
+Ajouté à `EVENTS` dans `autosync-service/autosync/uilog.py` : le service
+installé ne l'accepte qu'après `launcher\update-service.ps1` (sinon
+l'événement est ignoré, rien ne casse ; le service du dépôt l'a tout de suite).
+
+### Limites connues
+
+- Hors coquille (navigateur), rien ne change.
+- Au chargement, mpv peut changer deux fois de piste (Stremio puis le fork) :
+  petit accroc audio possible à la première seconde.
+- Une piste mal étiquetée avec une vraie langue (`eng` alors qu'elle est en
+  russe) n'est pas détectée : le titre ne compte que pour une langue absente
+  ou douteuse.
+- Pistes audio ajoutées après le premier `track-list` (fichier externe) : pas
+  de nouveau choix.
+
+### État
+
+En test (dev local, 2026-12-08).
