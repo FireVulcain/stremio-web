@@ -100,6 +100,8 @@ def main() -> int:
     parser.add_argument("--name", help="dossier de sortie (défaut : hash de l'URL)")
     parser.add_argument("--modes", default="auto,samples,samples4,window,full")
     parser.add_argument("--truth-lang", default="fre")
+    parser.add_argument("--audio-only", action="store_true", help="référence audio même s'il y a une piste texte")
+    parser.add_argument("--audio-track", type=int, help="rang de la piste audio (0 = première)")
     args = parser.parse_args()
 
     settings = load_settings()
@@ -167,7 +169,9 @@ def main() -> int:
             request = SyncRequest(video=video, subtitle=path.read_bytes(), subtitle_name=path.name,
                                   mode="samples" if mode == "samples4" else mode,
                                   sample_minutes=4.0 if mode == "samples4" else None,
-                                  exclude_reference_languages=[args.truth_lang])
+                                  exclude_reference_languages=[args.truth_lang],
+                                  reference_kind="audio" if args.audio_only else None,
+                                  audio={"ordinal": args.audio_track} if args.audio_track is not None else None)
             with tempfile.TemporaryDirectory() as tmp:
                 started = time.monotonic()
                 result, srt = run_sync(settings, request, Path(tmp), reference_cache)

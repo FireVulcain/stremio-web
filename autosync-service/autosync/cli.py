@@ -28,6 +28,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sample-positions", help="ex. 0.05,0.48,0.85")
     parser.add_argument("--window-minutes", type=float)
     parser.add_argument("--exclude-ref-lang", help="langues à ne jamais prendre comme référence, ex. fre (tests)")
+    parser.add_argument("--audio-track", type=int, help="rang de la piste audio jouée (0 = première), pour le repli audio")
+    parser.add_argument("--audio-only", action="store_true", help="ignore les pistes de sous-titres texte (tests)")
     parser.add_argument("--no-cache", action="store_true", help="ignore le cache de référence")
     parser.add_argument("--json", action="store_true", help="affiche le rapport complet en JSON")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -63,6 +65,8 @@ def main(argv: list[str] | None = None) -> int:
         sample_positions=[float(p) for p in args.sample_positions.split(",")] if args.sample_positions else None,
         window_minutes=args.window_minutes,
         exclude_reference_languages=args.exclude_ref_lang.split(",") if args.exclude_ref_lang else None,
+        audio={"ordinal": args.audio_track} if args.audio_track is not None else None,
+        reference_kind="audio" if args.audio_only else None,
     )
     output = args.output or args.subtitle.with_suffix(".sync.srt")
     reference_cache = settings.data_path / "references"
@@ -71,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
             reference_cache = Path(workdir) / "references"
         try:
             report, srt = run_sync(settings, request, Path(workdir), reference_cache,
-                                   progress=lambda step: logging.getLogger("autosync").info("étape : %s", step))
+                                   progress=lambda step, stage=None: logging.getLogger("autosync").info("étape : %s", step))
         except SyncError as error:
             print(f"Échec : {error}", file=sys.stderr)
             return 1

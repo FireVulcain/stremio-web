@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import Settings
@@ -93,6 +94,21 @@ class SubtitleTrack:
 
 
 @dataclass
+class AudioTrack:
+    index: int  # absolute stream index in the container
+    audio_index: int  # index among audio streams (0:a:N), same order as the player's list
+    codec: str
+    language: str
+    title: str
+    default: bool
+    channels: int | None
+
+    def describe(self) -> dict:
+        return {"index": self.index, "audioIndex": self.audio_index, "codec": self.codec,
+                "language": self.language or None, "title": self.title or None}
+
+
+@dataclass
 class ProbeResult:
     duration_ms: int | None
     start_ms: int
@@ -100,6 +116,7 @@ class ProbeResult:
     has_audio: bool
     read: ReadStats
     size_bytes: int | None = None
+    audio: list[AudioTrack] = field(default_factory=list)
 
 
 def _input_args(source: str, allow_file: bool) -> list[str]:
@@ -116,7 +133,7 @@ def _input_args(source: str, allow_file: bool) -> list[str]:
     return args
 
 
-def run(args: list[str], timeout: int, what: str) -> subprocess.CompletedProcess:
+def run(args: list[str], timeout: int, what: str, env: dict | None = None) -> subprocess.CompletedProcess:
     started = time.monotonic()
     log.debug("run %s: %s", what, " ".join(args))
     try:
@@ -126,6 +143,7 @@ def run(args: list[str], timeout: int, what: str) -> subprocess.CompletedProcess
             capture_output=True,
             timeout=timeout,
             shell=False,
+            env={**os.environ, **env} if env else None,
         )
     except subprocess.TimeoutExpired as error:
         raise MediaError(f"{what}: timeout after {timeout} s") from error
@@ -146,15 +164,23 @@ def probe(settings: Settings, source: str, allow_file: bool = False) -> ProbeRes
     duration = data.get("format", {}).get("duration")
     start_time = data.get("format", {}).get("start_time")
     subtitles: list[SubtitleTrack] = []
-    has_audio = False
+    audio: list[AudioTrack] = []
     for stream in data.get("streams", []):
         kind = stream.get("codec_type")
-        if kind == "audio":
-            has_audio = True
-        if kind != "subtitle":
-            continue
         tags = {key.lower(): value for key, value in (stream.get("tags") or {}).items()}
         disposition = stream.get("disposition") or {}
+        if kind == "audio":
+            audio.append(AudioTrack(
+                index=stream["index"],
+                audio_index=len(audio),
+                codec=(stream.get("codec_name") or "").lower(),
+                language=(tags.get("language") or "").lower(),
+                title=tags.get("title", ""),
+                default=bool(disposition.get("default")),
+                channels=stream.get("channels"),
+            ))
+        if kind != "subtitle":
+            continue
         title = tags.get("title", "")
         lowered = title.lower()
         subtitles.append(SubtitleTrack(
@@ -170,8 +196,9 @@ def probe(settings: Settings, source: str, allow_file: bool = False) -> ProbeRes
         duration_ms=int(float(duration) * 1000) if duration else None,
         start_ms=int(round(float(start_time) * 1000)) if start_time else 0,
         subtitles=subtitles,
-        has_audio=has_audio,
+        has_audio=bool(audio),
         read=read_stats(result),
+        audio=audio,
         size_bytes=int(data["format"]["size"]) if data.get("format", {}).get("size") else None,
     )
 
@@ -226,17 +253,54 @@ def extract_subtitle_window(settings: Settings, source: str, track: SubtitleTrac
     return stats
 
 
-def extract_audio_window(settings: Settings, source: str, output: Path,
-                         start_ms: int | None, duration_ms: int | None, allow_file: bool = False) -> None:
-    args = [settings.ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y", *_input_args(source, allow_file)]
+AUDIO_RATE = 8000  # alass resamples to 8 kHz for its voice activity detection anyway
+
+
+def choose_audio_track(tracks: list[AudioTrack], wanted: dict | None) -> AudioTrack | None:
+    """The audio track the player plays.
+
+    wanted comes from the page: {"ordinal": N, "lang": ..., "label": ...}, where N
+    is the position in the player's audio list (container order for mpv). The
+    language is checked when both sides have one; on a mismatch the first track
+    in that language wins. Without a choice: the default track, else the first.
+    """
+    if not tracks:
+        return None
+    wanted = wanted or {}
+    ordinal = wanted.get("ordinal")
+    lang = expand_languages([wanted.get("lang") or ""])
+    if isinstance(ordinal, int) and 0 <= ordinal < len(tracks):
+        track = tracks[ordinal]
+        if not lang or not track.language or track.language in lang:
+            return track
+    if lang:
+        for track in tracks:
+            if track.language in lang:
+                return track
+    return next((track for track in tracks if track.default), tracks[0])
+
+
+def extract_audio_window(settings: Settings, source: str, track: AudioTrack, output: Path,
+                         start_ms: int | None, duration_ms: int | None, allow_file: bool = False) -> ReadStats:
+    """Decode one audio track to 8 kHz mono WAV, in player time.
+
+    -ss before -i is accurate when decoding and relative to the container
+    start_time, so the WAV starts at player time start_ms. aresample with
+    first_pts=0 pads with silence when the audio track starts late, and keeps
+    gaps in the stream as silence.
+    """
+    args = [settings.ffmpeg, "-hide_banner", "-nostdin", "-v", "verbose", "-y", *_input_args(source, allow_file)]
     if start_ms is not None and start_ms > 0:
         args += ["-ss", f"{start_ms / 1000:.3f}"]
+    args += ["-i", source, "-map", f"0:a:{track.audio_index}", "-vn", "-sn", "-dn",
+             "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", str(AUDIO_RATE)]
     if duration_ms is not None:
         args += ["-t", f"{duration_ms / 1000:.3f}"]
-    args += ["-i", source, "-map", "0:a:0", "-vn", "-sn", "-ac", "1", "-ar", "16000",
-             "-c:a", "pcm_s16le", str(output)]
+    args += ["-c:a", "pcm_s16le", "-f", "wav", str(output)]
     timeout = settings.timeout_full_s if duration_ms is None else settings.timeout_window_s
-    run(args, timeout, f"ffmpeg audio window {start_ms}+{duration_ms}")
+    stats = read_stats(run(args, timeout, f"ffmpeg audio track {track.index} window {start_ms}+{duration_ms}"))
+    log.info("read %.1f MiB, %d seeks", stats.bytes / 1048576, stats.seeks)
+    return stats
 
 
 def convert_to_srt(settings: Settings, source: Path, output: Path) -> None:

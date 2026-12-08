@@ -17,12 +17,14 @@ RATIO_TOLERANCE = 0.0004
 SEGMENT_JUMP_MS = 250
 
 
-def run_alass(settings: Settings, reference: Path, candidate: Path, output: Path, split: bool) -> None:
-    args = [settings.alass, str(reference), str(candidate), str(output),
-            "--encoding-ref", "utf-8", "--encoding-inc", "utf-8"]
+def run_alass(settings: Settings, reference: Path, candidate: Path, output: Path, split: bool,
+              env: dict | None = None) -> None:
+    args = [settings.alass, str(reference), str(candidate), str(output), "--encoding-inc", "utf-8"]
+    if reference.suffix.lower() == ".srt":
+        args += ["--encoding-ref", "utf-8"]
     if not split:
         args.append("--no-split")
-    run(args, settings.timeout_alass_s, f"alass ({'split' if split else 'no-split'})")
+    run(args, settings.timeout_alass_s, f"alass ({'split' if split else 'no-split'})", env=env)
 
 
 def ratio_label(ratio: float) -> str | None:

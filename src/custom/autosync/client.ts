@@ -15,6 +15,13 @@ export type SyncPayload = {
         sampleMinutes?: number,
         windowMinutes?: number,
     },
+    // Audio track the player plays (rank among the audio tracks), used when
+    // there is no text subtitle track to align on.
+    audio?: {
+        ordinal: number,
+        lang?: string,
+        label?: string,
+    },
 };
 
 export type SyncReport = {

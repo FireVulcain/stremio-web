@@ -9,11 +9,12 @@ import json
 import logging
 import shutil
 import time
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import align, media, subs
+from . import align, audio, media, subs
 from .config import VERSION, Settings
 
 log = logging.getLogger("autosync.pipeline")
@@ -54,6 +55,10 @@ class SyncRequest:
     window_minutes: float | None = None
     # Languages never used as reference (tests: keep the ground truth track out).
     exclude_reference_languages: list[str] | None = None
+    # Audio track the player plays: {"ordinal": N, "lang": ..., "label": ...}.
+    audio: dict | None = None
+    # "audio" skips the text tracks (tests); None: text first, audio as fallback.
+    reference_kind: str | None = None
     params: dict = field(default_factory=dict)
     sample_minutes_steps: list[float] = field(default_factory=list)
     auto_full_max_bytes: int = 0
@@ -81,10 +86,15 @@ class SyncRequest:
             parts.update(minutes=self.window_minutes)
         if self.exclude_reference_languages:
             parts.update(exclude=sorted(self.exclude_reference_languages))
+        if self.reference_kind:
+            parts.update(kind=self.reference_kind)
         return _hash(json.dumps(parts, sort_keys=True).encode())
 
     def result_key(self) -> str:
-        return _hash(self.reference_key().encode() + hashlib.sha256(self.subtitle).digest())
+        # The audio choice only matters when there is no text track, but it is
+        # not known yet: it is part of the result key either way.
+        choice = json.dumps(self.audio or {}, sort_keys=True).encode()
+        return _hash(self.reference_key().encode() + choice + hashlib.sha256(self.subtitle).digest())
 
 
 def _hash(data: bytes) -> str:
@@ -212,83 +222,151 @@ def _stage_label(name: str, minutes: float | None, request: SyncRequest) -> str:
 
 
 def _reference(settings: Settings, request: SyncRequest, workdir: Path, reference_cache: Path,
-               progress: Progress, label: str) -> tuple[list[subs.Cue], dict, dict]:
-    """Return (reference cues in player time, meta, what was read for it)."""
+               progress: Progress, label: str) -> tuple[dict, dict, dict]:
+    """Return (reference, meta, what was read for it).
+
+    reference is {"kind": "subtitles", "cues": [...]} (text track, preferred) or
+    {"kind": "audio", "timeline": wav, "windows": [(start_ms, length_ms, wav)]}
+    (the audio track the player plays, when the video has no text track).
+    """
     ref_key = request.reference_key()
     ref_srt = reference_cache / f"{ref_key}.srt"
     ref_meta = reference_cache / f"{ref_key}.json"
-    if ref_srt.is_file() and ref_meta.is_file():
+    meta = json.loads(ref_meta.read_text(encoding="utf-8")) if ref_meta.is_file() else None
+    read = {"cached": True, "bytes": 0, "firstRead": meta.get("read") if meta else None}
+
+    if meta and meta["method"] == "subtitles" and ref_srt.is_file():
         log.info("reference cache hit %s (%s)", ref_key, label)
-        meta = json.loads(ref_meta.read_text(encoding="utf-8"))
-        # firstRead: what extracting this reference cost when it was not cached.
-        return subs.load_srt(ref_srt), meta, {"cached": True, "bytes": 0, "firstRead": meta.get("read")}
+        return {"kind": "subtitles", "cues": subs.load_srt(ref_srt)}, meta, read
 
-    progress(f"{label} : analyse de la vidéo")
-    probe = media.probe(settings, request.video.url, request.video.allow_file)
-    log.info("probe: duration %s ms, size %s, %d subtitle tracks, audio %s",
-             probe.duration_ms, probe.size_bytes, len(probe.subtitles), probe.has_audio)
-    windows = _plan_windows(request.mode, probe.duration_ms, request)
-    track = media.choose_reference_track(probe.subtitles, request.exclude_reference_languages)
-    if track is None:
-        image_tracks = [s.codec for s in probe.subtitles if not s.is_text]
-        log.info("no text subtitle track (image tracks: %s)", image_tracks)
-        raise SyncError("Aucune piste de sous-titres texte dans la vidéo (fallback audio : étape 4).")
-    log.info("reference track: %s", track.describe())
-    reference, reads = _extract_reference(settings, request, probe, track, windows, workdir, progress, label)
-    read = {
-        "cached": False,
-        "probeBytes": probe.read.bytes,
-        "extractBytes": [stats.bytes for stats in reads],
-        "seeks": probe.read.seeks + sum(stats.seeks for stats in reads),
-        "bytes": probe.read.bytes + sum(stats.bytes for stats in reads),
-    }
-    log.info("read from the video: %.1f MiB (probe %.2f MiB, extraction %s MiB)", read["bytes"] / 1048576,
-             probe.read.bytes / 1048576, ", ".join(f"{b / 1048576:.1f}" for b in read["extractBytes"]))
-    meta = {
-        "method": "subtitles",
-        "source": track.describe(),
-        "windows": windows,
-        "durationMs": probe.duration_ms,
-        "sizeBytes": probe.size_bytes,
-        "read": read,
-    }
-    if len(reference) >= MIN_CUES:
-        subs.save_srt(reference, ref_srt)
+    probe = None
+    if meta is None or meta["method"] != "audio":
+        progress(f"{label} : analyse de la vidéo")
+        probe = media.probe(settings, request.video.url, request.video.allow_file)
+        log.info("probe: duration %s ms, size %s, %d subtitle tracks, %d audio tracks",
+                 probe.duration_ms, probe.size_bytes, len(probe.subtitles), len(probe.audio))
+        windows = _plan_windows(request.mode, probe.duration_ms, request)
+        track = None
+        if request.reference_kind != "audio":
+            track = media.choose_reference_track(probe.subtitles, request.exclude_reference_languages)
+        if track is not None:
+            log.info("reference track: %s", track.describe())
+            reference, reads = _extract_reference(settings, request, probe, track, windows, workdir, progress, label)
+            read = {
+                "cached": False,
+                "probeBytes": probe.read.bytes,
+                "extractBytes": [stats.bytes for stats in reads],
+                "seeks": probe.read.seeks + sum(stats.seeks for stats in reads),
+                "bytes": probe.read.bytes + sum(stats.bytes for stats in reads),
+            }
+            log.info("read from the video: %.1f MiB (probe %.2f MiB, extraction %s MiB)", read["bytes"] / 1048576,
+                     probe.read.bytes / 1048576, ", ".join(f"{b / 1048576:.1f}" for b in read["extractBytes"]))
+            meta = {"method": "subtitles", "source": track.describe(), "windows": windows,
+                    "durationMs": probe.duration_ms, "sizeBytes": probe.size_bytes, "read": read}
+            if len(reference) >= MIN_CUES:
+                subs.save_srt(reference, ref_srt)
+                ref_meta.write_text(json.dumps(meta), encoding="utf-8")
+            return {"kind": "subtitles", "cues": reference}, meta, read
+        if not probe.audio:
+            raise SyncError("Ni piste de sous-titres texte ni piste audio dans la vidéo.")
+        image_tracks = [t.codec for t in probe.subtitles if not t.is_text]
+        log.info("no text subtitle track (image tracks: %s): audio reference", image_tracks)
+        meta = {"method": "audio", "windows": windows, "durationMs": probe.duration_ms,
+                "sizeBytes": probe.size_bytes, "audioTracks": [t.__dict__ for t in probe.audio],
+                "probeBytes": probe.read.bytes}
         ref_meta.write_text(json.dumps(meta), encoding="utf-8")
-    return reference, meta, read
+
+    # Audio reference: the track the player plays, one WAV per window (cached per track).
+    tracks = [media.AudioTrack(**t) for t in meta["audioTracks"]]
+    track = media.choose_audio_track(tracks, request.audio)
+    log.info("audio reference: %s (player choice %s)", track.describe(), request.audio)
+    windows = meta["windows"]
+    spans = [tuple(w) for w in windows] if windows else [(0, None)]
+    extract_bytes, wavs = [], []
+    for number, (start_ms, length_ms) in enumerate(spans, start=1):
+        wav = reference_cache / f"{ref_key}-a{track.index}-{number}.wav"
+        if not wav.is_file():
+            progress(f"{label} : audio, fenêtre {number}/{len(spans)}" if windows else f"{label} : extraction de l'audio")
+            partial = wav.with_suffix(".part.wav")
+            stats = media.extract_audio_window(settings, request.video.url, track, partial, start_ms, length_ms,
+                                               request.video.allow_file)
+            partial.replace(wav)
+            extract_bytes.append(stats.bytes)
+        wavs.append((start_ms, length_ms, wav))
+    probe_bytes = probe.read.bytes if probe else 0
+    if probe or extract_bytes:
+        read = {"cached": False, "probeBytes": probe_bytes, "extractBytes": extract_bytes,
+                "bytes": probe_bytes + sum(extract_bytes)}
+        meta["read"] = read
+        ref_meta.write_text(json.dumps(meta), encoding="utf-8")
+    if windows:
+        duration = meta.get("durationMs") or max(s + l for s, l in spans)
+        timeline = workdir / "reference.wav"
+        audio.write_timeline([(s, l, w) for s, l, w in wavs], duration, timeline)
+    else:
+        timeline = wavs[0][2]
+    meta = {**meta, "source": {**track.describe(), "kind": "audio"}}
+    return {"kind": "audio", "timeline": timeline, "windows": wavs}, meta, read
 
 
-def _assess(mode: str, windows, reference: list[subs.Cue], checks: list[dict]) -> list[str]:
-    """Reasons not to trust a result: "cut", "fewCues", "lowMatch"."""
+def _assess(mode: str, windows, counts: list[int], checks: list[dict], has_match_rates: bool) -> list[str]:
+    """Reasons not to trust a result: "cut", "fewCues", "lowMatch".
+
+    counts: cues per sample window (reference cues, or subtitle cues with an
+    audio reference).
+    """
     issues = []
     residuals = [c["residualMs"] for c in checks if c["residualMs"] is not None]
     if len(residuals) >= 2 and max(residuals) - min(residuals) > WINDOW_SPREAD_WARNING_MS:
         issues.append("cut")
-    if mode != "full" and windows:
-        counts = [len(subs.cues_in_range(reference, w[0], w[0] + w[1])) for w in windows]
+    if mode != "full" and windows and counts:
         if min(counts) < MIN_WINDOW_REFERENCE_CUES or sum(counts) < MIN_SAMPLE_REFERENCE_CUES:
             issues.append("fewCues")
-    rates = [c["matchRate"] for c in checks if c["matchRate"] is not None]
-    if not rates or min(rates) < 0.5:
+    if has_match_rates:
+        rates = [c["matchRate"] for c in checks if c["matchRate"] is not None]
+        if not rates or min(rates) < 0.5:
+            issues.append("lowMatch")
+    elif not residuals:
         issues.append("lowMatch")
     return issues
 
 
-def _align(settings: Settings, request: SyncRequest, candidate: list[subs.Cue], reference: list[subs.Cue],
+def _wav_slice(source: Path, start_ms: int, length_ms: int, output: Path) -> Path:
+    with wave.open(str(source), "rb") as reader:
+        rate = reader.getframerate()
+        reader.setpos(min(reader.getnframes(), start_ms * rate // 1000))
+        data = reader.readframes(length_ms * rate // 1000)
+        with wave.open(str(output), "wb") as writer:
+            writer.setnchannels(reader.getnchannels())
+            writer.setsampwidth(reader.getsampwidth())
+            writer.setframerate(rate)
+            writer.writeframes(data)
+    return output
+
+
+def _align(settings: Settings, request: SyncRequest, candidate: list[subs.Cue], reference: dict,
            meta: dict, workdir: Path, progress: Progress, label: str) -> tuple[dict, list[subs.Cue]]:
-    if len(reference) < MIN_CUES:
-        return {"issues": ["fewCues"], "referenceCues": len(reference)}, []
     windows = meta["windows"]
+    is_audio = reference["kind"] == "audio"
+    if not is_audio and len(reference["cues"]) < MIN_CUES:
+        return {"issues": ["fewCues"], "referenceCues": len(reference["cues"])}, []
     progress(f"{label} : synchronisation avec alass")
     candidate_path = workdir / "candidate.srt"
     output_path = workdir / "output.srt"
     aligned = _for_alignment(candidate)
-    reference_aligned = _for_alignment(reference)
-    log.info("alignment: %d/%d candidate cues, %d/%d reference cues (longer than %d s left out)",
-             len(aligned), len(candidate), len(reference_aligned), len(reference), MAX_ALIGN_CUE_MS // 1000)
     subs.save_srt(aligned, candidate_path)
-    subs.save_srt(reference_aligned, workdir / "reference.srt")
-    align.run_alass(settings, workdir / "reference.srt", candidate_path, output_path, split=request.mode == "full")
+    if is_audio:
+        reference_path = reference["timeline"]
+        log.info("alignment: %d/%d candidate cues on audio", len(aligned), len(candidate))
+    else:
+        reference_aligned = _for_alignment(reference["cues"])
+        reference_path = workdir / "reference.srt"
+        subs.save_srt(reference_aligned, reference_path)
+        log.info("alignment: %d/%d candidate cues, %d/%d reference cues (longer than %d s left out)",
+                 len(aligned), len(candidate), len(reference_aligned), len(reference["cues"]),
+                 MAX_ALIGN_CUE_MS // 1000)
+    align.run_alass(settings, reference_path, candidate_path, output_path, split=request.mode == "full",
+                    env=audio.alass_env(settings) if is_audio else None)
     after_raw = subs.parse_srt(subs.decode_bytes(output_path.read_bytes()), raw=True)
     if len(after_raw) != len(aligned):
         log.warning("alass returned %d cues for %d", len(after_raw), len(aligned))
@@ -298,15 +376,27 @@ def _align(settings: Settings, request: SyncRequest, candidate: list[subs.Cue], 
     if windows:
         check_windows = [tuple(w) for w in windows]
     else:
-        duration = meta.get("durationMs") or (reference[-1].end if reference else 0)
+        duration = meta.get("durationMs") or (corrected[-1].end if corrected else 0)
         check_request = dataclasses.replace(request, mode="samples", sample_minutes=max(request.sample_minutes_steps))
         check_windows = _plan_windows("samples", duration, check_request) or []
     progress(f"{label} : vérification par fenêtre")
-    checks = align.window_check(settings, reference_aligned, _for_alignment(corrected), check_windows, workdir)
-    issues = _assess(request.mode, windows, reference, checks)
+    corrected_aligned = _for_alignment(corrected)
+    if is_audio:
+        if windows:
+            check_wavs = [(s, l, w) for s, l, w in reference["windows"]]
+        else:
+            check_wavs = [(s, l, _wav_slice(reference["timeline"], s, l, workdir / f"slice_{n}.wav"))
+                          for n, (s, l) in enumerate(check_windows, start=1)]
+        checks = audio.window_check(settings, corrected_aligned, check_wavs, workdir)
+        counts = [len(subs.cues_in_range(corrected_aligned, s, s + l)) for s, l in check_windows]
+    else:
+        checks = align.window_check(settings, reference_aligned, corrected_aligned, check_windows, workdir)
+        counts = [len(subs.cues_in_range(reference["cues"], s, s + l)) for s, l in check_windows]
+    issues = _assess(request.mode, windows, counts, checks, has_match_rates=not is_audio)
     result = {
         "windows": [{"startMs": w[0], "durationMs": w[1]} for w in windows] if windows else None,
-        "referenceCues": len(reference),
+        "referenceCues": None if is_audio else len(reference["cues"]),
+        "windowCues": counts,
         "correction": correction.to_dict(),
         "checks": checks,
         "issues": issues,
@@ -430,7 +520,11 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
 def summary(report: dict) -> str:
     """One line in French for the toast."""
     correction = report["correction"]
-    method = "sous-titres intégrés" if report["method"] == "subtitles" else "audio"
+    if report["method"] == "subtitles":
+        method = "sous-titres intégrés"
+    else:
+        reference = report.get("reference") or {}
+        method = f"audio ({reference.get('language') or reference.get('title') or 'piste ' + str(reference.get('audioIndex', 0) + 1)})"
     parts = [method, report.get("stageLabel", "").lower() or report["mode"]]
     offset = correction["offsetMs"] / 1000
     parts.append(f"décalage {offset:+.2f} s".replace(".", ","))

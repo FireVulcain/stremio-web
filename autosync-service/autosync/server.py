@@ -217,6 +217,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             result["window_minutes"] = value
         return result
 
+    def parse_audio(payload: dict) -> dict | None:
+        """Audio track the player plays, for the audio fallback."""
+        audio = payload.get("audio")
+        if audio is None:
+            return None
+        if not isinstance(audio, dict):
+            raise BadRequest("audio invalide.")
+        result: dict = {}
+        ordinal = audio.get("ordinal")
+        if ordinal is not None:
+            if not isinstance(ordinal, int) or isinstance(ordinal, bool) or not 0 <= ordinal < 64:
+                raise BadRequest("audio.ordinal invalide.")
+            result["ordinal"] = ordinal
+        for key, limit in (("lang", 16), ("label", 200)):
+            value = audio.get(key)
+            if isinstance(value, str) and value:
+                result[key] = value[:limit]
+        return result or None
+
     async def read_json(request: Request) -> dict:
         limit = settings.max_subtitle_bytes * 4 // 3 + 64 * 1024
         length = request.headers.get("content-length")
@@ -340,7 +359,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise BadRequest("Sous-titre manquant (url ou body).")
 
         sync_request = SyncRequest(video=video, subtitle=data, subtitle_name=str(subtitle.get("name") or "subtitle")[:200],
-                                   mode=mode, **parse_options(payload))
+                                   mode=mode, audio=parse_audio(payload), **parse_options(payload))
         sync_request.resolved(settings)
         # Before the download, key on the URL; the real key is set once the bytes are known.
         provisional_key = sync_request.result_key() if data else hashlib.sha256(

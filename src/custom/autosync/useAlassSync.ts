@@ -27,6 +27,12 @@ type Track = {
     embedded?: boolean,
 };
 
+type AudioTrack = {
+    id: string,
+    lang?: string | null,
+    label?: string | null,
+};
+
 type MenuProps = {
     extraSubtitlesTracks: Track[],
     selectedExtraSubtitlesTrackId: string | null,
@@ -37,7 +43,11 @@ type MenuProps = {
 type Args<P extends MenuProps> = {
     player: { selected: { stream: StreamLike } | null },
     video: {
-        state: { stream: unknown | null },
+        state: {
+            stream: unknown | null,
+            audioTracks?: AudioTrack[] | null,
+            selectedAudioTrackId?: string | null,
+        },
         addExtraSubtitlesTracks: (tracks: Track[]) => void,
     },
     streamingServer: {
@@ -62,6 +72,20 @@ export type AlassSyncProps = {
 const shortLanguage = (lang: string) => {
     const language = languages.find(lang);
     return (language?.alpha2 ?? lang).toUpperCase();
+};
+
+// Audio track the player plays, for the audio fallback of the service. Embedded
+// tracks are listed in container order, so the rank is ffmpeg's 0:a:N.
+const selectedAudio = (tracks: AudioTrack[] | null | undefined, selectedId: string | null | undefined) => {
+    if (!Array.isArray(tracks) || tracks.length === 0) return undefined;
+    const ordinal = tracks.findIndex((track) => track.id === selectedId);
+    if (ordinal < 0) return undefined;
+    const track = tracks[ordinal];
+    return {
+        ordinal,
+        lang: typeof track.lang === 'string' && track.lang ? track.lang : undefined,
+        label: typeof track.label === 'string' && track.label ? track.label : undefined,
+    };
 };
 
 const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, menuProps }: Args<P>): P & { alassSync: AlassSyncProps } => {
@@ -151,7 +175,8 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 { sampleMinutes: settings.sampleMinutes }
                 :
                 mode === 'window' ? { windowMinutes: settings.windowMinutes } : undefined;
-            const started = await startSync(settings.serviceUrl, { video: target, subtitle: candidate, mode, options }, controller.signal);
+            const audio = selectedAudio(video.state.audioTracks, video.state.selectedAudioTrackId);
+            const started = await startSync(settings.serviceUrl, { video: target, subtitle: candidate, mode, options, audio }, controller.signal);
             setServiceUp(true);
             // One toast per analysis stage (extraits, extraits élargis, analyse complète).
             let lastStage: string | null = null;

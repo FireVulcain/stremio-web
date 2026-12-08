@@ -18,8 +18,16 @@ par le bouton "Synchro auto (alass)" de ce fork (code dans `src/custom/autosync/
 4. **Vérification.** Chaque fenêtre est réalignée seule contre le résultat. Si les
    résidus diffèrent d'une fenêtre à l'autre, il y a des coupures : le toast
    propose alors l'analyse complète.
-5. **Fallback** (étape 4 du projet, pas encore fait) : sans piste texte, la
-   référence vient de l'audio (détection de voix).
+5. **Repli audio.** Sans piste texte (aucune piste, ou seulement PGS/VobSub), la
+   référence est la piste audio que le player joue : l'UI envoie son rang parmi
+   les pistes audio (`0:a:N` pour ffmpeg), sa langue et son libellé. Le service la
+   décode en WAV 8 kHz mono, fenêtre par fenêtre (silence ailleurs, pour garder les
+   positions), et alass aligne sur la détection de voix. Si le rang ne correspond
+   pas (langue différente), le service prend la première piste de cette langue,
+   sinon la piste par défaut. Une piste texte reste toujours prioritaire.
+   Précision attendue : environ 150 ms de biais (début des voix, amorce AAC),
+   contre quelques ms avec une piste texte. Le choix de la piste compte : un
+   doublage ou une voix off décalée donne un sous-titre calé sur elle.
 
 Le résultat est un SRT servi sur `/result/<clé>.srt`.
 
@@ -84,7 +92,8 @@ Depuis `autosync-service` :
 
 VIDEO est un fichier local ou une URL http(s). Options : `--mode samples|window|full`,
 `--sample-minutes`, `--sample-positions 0.05,0.48,0.85`, `--window-minutes`,
-`--no-cache`, `-o SORTIE.srt`.
+`--audio-track N` (rang de la piste audio jouée, 0 = première), `--audio-only`
+(ignore les pistes texte, pour tester le repli audio), `--no-cache`, `-o SORTIE.srt`.
 
 ## API HTTP
 
@@ -98,7 +107,8 @@ Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` éga
     "video": {"url": "...", "streamUrl": "...", "streamingServerUrl": "http://127.0.0.1:11470", "key": "..."},
     "subtitle": {"url": "..."} ou {"bodyBase64": "...", "name": "fichier.srt"} ou {"body": "..."},
     "mode": "samples",
-    "options": {"sampleMinutes": 4, "samplePositions": [0.05, 0.48, 0.85], "windowMinutes": 15}
+    "options": {"sampleMinutes": 4, "samplePositions": [0.05, 0.48, 0.85], "windowMinutes": 15},
+    "audio": {"ordinal": 1, "lang": "kor", "label": "Original"}
   }
   ```
   renvoie un job : `{jobId, status, step}`.
@@ -160,6 +170,20 @@ compare au résultat attendu.
 Tests unitaires de la mesure du ratio et du décalage (toutes les paires de framerates,
 1001/1000 avec et sans coupure).
 
+```powershell
+.venv\Scripts\python tests\make_audio_media.py
+```
+
+```powershell
+.venv\Scripts\python tests\run_audio_cases.py
+```
+
+Repli audio (Windows uniquement, voix System.Speech). Le premier crée
+`test_audio.mkv` sans sous-titres, avec deux pistes audio : 0 rus par défaut (voix
+off 1,5 s en retard) et 1 kor (à l'heure). Le second synchronise les candidats sur
+la piste 1 (modes auto et complet, tolérance 250 ms), puis sur la piste 0 et sans
+sélection, où il attend le retard de 1,5 s.
+
 ### Test sur un vrai film
 
 Avec une release MULTI qui a une piste FR complète (non forcée) et une piste EN :
@@ -171,8 +195,7 @@ Avec une release MULTI qui a une piste FR complète (non forcée) et une piste E
 
 La piste FR sert de vérité terrain. Le script en tire des copies dégradées
 (décalage, 25/23,976, 24/23,976, coupure), les synchronise dans chaque mode avec la
-FR exclue du choix de la référence, et écrit dans `data
-eal-tests	itre\` un
+FR exclue du choix de la référence, et écrit dans `data\real-tests\titre\` un
 rapport : erreur résiduelle par réplique (médiane, P90, max) et volume lu par mode
 (probe, ouverture et seek, lecture).
 `tests\serve_media.py` sert un dossier en HTTP avec support des Range, pour tester
