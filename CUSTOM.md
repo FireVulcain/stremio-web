@@ -5,6 +5,10 @@ synchronisation des sous-titres indépendante ("Synchro auto (alass)"), appuyée
 un service local. Il ne touche ni à l'Auto Sync de Stremio ni aux contrôles
 Supporter.
 
+Il ajoute aussi des réglages perso du lecteur de la coquille (mpv) : vitesse
+qui suit mpv et démarre à celle de `mpv.conf`, menu vitesse par paliers de 0,1,
+raccourcis D/S, zoom « Recadré » par défaut. Voir « Chantier perso » plus bas.
+
 La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 
 ## Fichiers propres au fork
@@ -13,6 +17,7 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 - `.github/workflows/autosync-release.yml` : rebase quotidien, build et release `latest`.
 - `tests/autosyncSession.test.js` : partiel puis final (voir `syncSession.ts`).
 - `tests/autosyncUiLog.test.js` : journal des événements de l'UI (voir `uiLog.ts`).
+- `tests/autosyncPerso.test.js` : vitesse (paliers, arrondi, format, vitesse de départ) et réglages perso (voir `src/custom/perso/`).
 - `autosync-service/` : service Python local (ffmpeg + alass). Voir son README.
   Il contient aussi le launcher Windows (`autosync/launcher.py`, `winsys.py`,
   `uiupdate.py`, `uiserver.py`) : un seul processus Python sert le service et
@@ -29,13 +34,22 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
   - `srtTiming.ts` : compare les horodatages de chaque nouveau résultat à ceux du dernier appliqué (pas de rechargement s'ils sont identiques à 50 ms près).
   - `resolveVideo.ts` : recalcule l'URL réellement lue par le player (stremio-video ne l'expose pas).
   - `settings.ts` : URL du service, mode et `interimDelayMs`, dans `localStorage` (clé `autosyncAlass`).
+- `src/custom/perso/` : réglages perso du lecteur (voir « Chantier perso »).
+  - `usePersoVideo.ts` : enveloppe le résultat de `useVideo()`. `state.playbackSpeed` devient la dernière vitesse annoncée par mpv (événements `mpv-prop-change` de la coquille). À chaque chargement d'un fichier par mpv (`mpv-event-video-ready` avec `ready: false`, ou nouveau `path`), envoie la vitesse de départ et le zoom du flux (ou le zoom par défaut).
+  - `speed.ts` : paliers (0,5 à 3 par 0,1), arrondi, format « 1,5 », vitesse de départ (première vitesse annoncée par mpv dans la session de la coquille, gardée en `sessionStorage`, clé `autosyncPersoMpvSpeed`).
+  - `usePersoSpeedKeys.ts` : raccourci `persoSpeed` (S = -0,1, D = +0,1) et état de l'indicateur (2 s).
+  - `SpeedOsd.tsx`, `SpeedOsd.less` : indicateur « Vitesse 1,5x ».
+  - `SpeedMenu.tsx`, `SpeedMenu.less` : menu vitesse (une ligne par unité, une colonne par dixième), mêmes props que celui d'upstream.
+  - `settings.ts` : zoom par défaut (`contain`, `cover`, `fill` ; `cover` par défaut) dans `localStorage` (clé `autosyncPerso`).
+  - `PersoSettings.tsx` : groupe « Autosync / perso » de Paramètres > Lecteur (zoom par défaut, vitesse de départ relevée).
 
 ## Points d'accroche dans les fichiers d'upstream
 
 Liste courte, à tenir à jour : ces lignes sont les seules sources possibles de
-conflit au rebase. Chacune porte le commentaire `fork: alass sync, see CUSTOM.md`.
+conflit au rebase. Chacune porte le commentaire `fork: alass sync, see CUSTOM.md`
+ou `fork: perso, see CUSTOM.md` (sauf `shortcuts.json`, où le JSON n'en permet pas).
 
-### `src/routes/Player/Player.js` (3 lignes)
+### `src/routes/Player/Player.js` : synchro alass (3 lignes)
 
 1. Import : `const { useAlassSync } = require('stremio/custom/autosync');`
 2. Dans la déstructuration du résultat de `useSubtitles(...)` :
@@ -44,6 +58,43 @@ conflit au rebase. Chacune porte le commentaire `fork: alass sync, see CUSTOM.md
    `const subtitlesMenuProps = useAlassSync({ player, video, streamingServer, menuProps: baseSubtitlesMenuProps });`
 
 Les deux `{...subtitlesMenuProps}` existants (panneau et bottom sheet) ne changent pas.
+
+### `src/routes/Player/Player.js` : perso (8 lignes)
+
+1. À la place de `const SpeedMenu = require('./SpeedMenu');` :
+   `const { SpeedMenu } = require('stremio/custom/perso');`
+2. Import, après celui de l'alass :
+   `const { usePersoVideo, usePersoSpeedKeys, SpeedOsd } = require('stremio/custom/perso');`
+3. `const video = usePersoVideo(useVideo(), player.streamState?.videoScale);`
+   (au lieu de `const video = useVideo();`)
+4. Dans `onPlaybackSpeedChanged`, la ligne `streamStateChanged({ playbackSpeed: speed });`
+   est remplacée par un commentaire : la vitesse n'est plus gardée dans l'état du flux.
+5. L'effet qui appliquait `player.streamState?.playbackSpeed` au chargement
+   (8 lignes, juste après celui de `setMediaTitle`) est remplacé par un commentaire.
+6. Juste après `useShortcut('speed', ...)` :
+   `const persoSpeedOsd = usePersoSpeedKeys(video, !menusOpen);`
+7. `<Indicator ... disabled={subtitlesMenuOpen || speedMenuOpen || persoSpeedOsd.shown} />`
+   (l'indicateur d'upstream se tait pendant le nôtre).
+8. Juste après `<Indicator ... />` :
+   `<SpeedOsd className={classnames(styles['layer'], styles['indicator-layer'])} {...persoSpeedOsd} />`
+
+L'effet d'upstream qui applique `videoScale` reste : il part trop tôt dans la
+coquille (voir plus bas), `usePersoVideo` repasse derrière.
+
+### `src/routes/Settings/Player/Player.tsx` (2 lignes)
+
+1. Import : `import { PersoSettings } from 'stremio/custom/perso';`
+2. Dernier enfant du `React.Fragment`, après le groupe « Avancé » : `<PersoSettings />`
+
+### `src/common/Shortcuts/shortcuts.json` (3 changements)
+
+1. `subtitlesMenu` : `[["J"]]` (au lieu de `[["S"]]`).
+2. `statisticsMenu` (maintien « détails ») : `[["Shift", "D"]]` (au lieu de `[["D"]]`).
+   Le relâchement dans `onKeyUp` de Player.js teste toujours `KeyD`/`D` : rien à changer.
+3. Nouvelle entrée après `speed` : `persoSpeed`, libellé `Vitesse -0,1 / +0,1`,
+   `[["S"], ["D"]]` (l'ordre compte : combo 0 = S, plus lent).
+
+`infoMenu` reste sur I.
 
 ### `src/routes/Player/SubtitlesMenu/SubtitlesMenu.js` (4 lignes)
 
@@ -60,6 +111,12 @@ Réappliquer les lignes ci-dessus à la main. Si upstream renomme `useSubtitles`
 `subtitlesMenuProps`, `onExtraSubtitlesTrackSelected`,
 `onExtraSubtitlesDelayChanged` ou `extraSubtitlesTracks`, adapter
 `src/custom/autosync/useAlassSync.ts`.
+
+Pour le perso : si upstream change les props de `SpeedMenu`, l'`Indicator`, le
+nom d'un raccourci (`speed`, `subtitlesMenu`, `statisticsMenu`) ou les
+événements de la coquille (`mpv-prop-change`, `mpv-event-video-ready`),
+adapter `src/custom/perso/`. Si upstream supprime de lui-même l'effet qui
+applique `playbackSpeed`, le point 5 disparaît.
 
 ## Action quotidienne (`autosync-release.yml`)
 
@@ -102,3 +159,114 @@ gh attestation verify webui.zip --repo FireVulcain/stremio-web
 Après un rebase par l'Action, la branche locale `autosync` a divergé : la
 remettre à niveau avec `git fetch origin` puis `git rebase origin/autosync` (ou
 `git reset --hard origin/autosync` s'il n'y a rien de local).
+
+## Chantier perso : vitesse, raccourcis, zoom (décembre 2026)
+
+Résumé pour reprendre sans contexte. Code dans `src/custom/perso/`, points
+d'accroche listés plus haut, tests dans `tests/autosyncPerso.test.js`.
+
+### Demandé
+
+1. L'UI (menu vitesse, `playbackSpeed`) montre toujours la vitesse réelle de mpv,
+   y compris celle de `mpv.conf` (`speed=1.40`), jamais 1x par erreur.
+2. Menu vitesse par paliers de 0,1 de 0,5 à 3.
+3. D = +0,1, S = -0,1 à partir de la vitesse réelle, indicateur « Vitesse 1,5x »
+   pendant 2 s, rien dans un champ texte. Sous-titres sur J, I reste le panneau
+   d'infos, le maintien « détails » passe sur Maj+D.
+4. Comme mpv : chaque vidéo démarre à la vitesse de `mpv.conf` ; une vitesse
+   changée à la main n'est pas reprise à la vidéo ou l'épisode suivant.
+   Pas de vitesse par défaut à coder.
+5. Zoom « Recadré » (`cover`, panscan 1.0) par défaut, réglable dans un groupe
+   « Autosync / perso » stocké en local.
+
+### Ce qu'il faut savoir de ShellVideo (stremio-video 0.3.0)
+
+- `unload` (au début de chaque chargement) remet sa copie de la vitesse à 1
+  sans l'annoncer, envoie `panscan 0.0` et annonce `videoScale: contain`.
+- `load` envoie, juste après `loadfile`, `speed` = sa copie : la vitesse que mpv
+  a annoncée à la création de l'instance (1,4 au premier film), puis 1 pour les
+  suivants (instance réutilisée).
+- Le `stream` que voient les effets du Player vient de `withStreamingServer`,
+  annoncé dès le début du chargement, avant la conversion du flux et avant que
+  ShellVideo charge le fichier. Ce que le Player règle à ce moment-là
+  (`videoScale`, `playbackSpeed`) est ignoré (ShellVideo n'a pas encore de flux)
+  ou écrasé ensuite par l'`unload`/`load` de ShellVideo. C'est pour ça que
+  `panscan=1.0` de `mpv.conf` et le zoom de l'état du flux ne tenaient pas.
+- La coquille (shell-ng 5.0.29) envoie `mpv-event-video-ready` `{loadId, ready:
+  false}` à chaque `stop`/`loadfile` reçu, et `mpv-prop-change` pour `path`.
+  Ils arrivent après le lot envoyé par ShellVideo : c'est là que
+  `usePersoVideo` envoie vitesse et zoom, qui passent donc en dernier.
+- La coquille ne laisse passer que certaines propriétés : `sub-ass-force-margins`
+  et `audio-spdif` envoyés par Stremio sont refusés ; pas de `show-text`.
+
+### Vitesse de départ
+
+Première vitesse annoncée par mpv à la page dans la session de la coquille
+(réponse à l'observation de `speed` à la création de ShellVideo, avant toute
+commande), gardée en `sessionStorage` : elle survit à un rechargement de la
+page, elle est relue à chaque redémarrage de Stremio. Après une modification
+de `mpv.conf`, redémarrer Stremio. Elle est affichée dans Paramètres > Lecteur >
+« Autosync / perso ».
+
+### `mpv.conf` de l'utilisateur face à Stremio (relevé du 2026-12-08)
+
+La coquille crée mpv avec ses réglages (hwdec, vo, gpu-context, scale...), puis
+charge le fichier choisi dans Paramètres > Appareil > mpv config, puis force
+`keep-open=no` et `loop-file=no`. Ensuite, ShellVideo envoie ses propriétés à
+chaque chargement.
+
+- S'applique : `video-sync=display-resample`, `interpolation`,
+  `tscale=oversample`, `sub-border-size`, `sub-shadow-*`, `sub-border-style`,
+  `sub-use-margins`, `sub-ass-use-margins`, `sub-ass-force-margins` (Stremio ne
+  peut pas le changer), `demuxer-mkv-subtitle-preroll`, `sub-fix-timing`,
+  `volume-max=200` (mais le curseur de Stremio s'arrête à 100), `sub-font-size`
+  (multiplié par la taille de sous-titres de Stremio, `sub-scale`).
+- Remplacé par Stremio à chaque chargement : `hwdec` (réglage Décodage
+  matériel), `sub-ass-override` (`no` ou `strip` selon « Style ASS »),
+  `sub-color`, `sub-back-color`, `sub-border-color`, `sub-pos` (réglages de
+  sous-titres de Stremio), `slang` (Stremio envoie `sid no` et choisit
+  lui-même la piste).
+- Remplacé avant ce chantier, réglé par le fork maintenant : `speed` (1,4 au
+  premier film seulement), `panscan` (remis à 0 à chaque chargement).
+- Sans effet : `geometry`, `autofit-*` (mpv est incrusté dans la fenêtre),
+  `sub-auto`, `sub-file-paths`, `use-filedir-conf` (flux HTTP, pas de fichier
+  local), OSD de mpv (`osd-*` : Stremio a ses propres indicateurs),
+  probablement `cursor-autohide`. `input.conf`, `scripts`, `script-opts` du
+  dossier mpv ne sont pas chargés : la coquille ne charge que le fichier choisi.
+- À surveiller : `save-position-on-quit` (et `watch_later`). mpv pourrait
+  reprendre un flux là où il l'a quitté alors que Stremio gère lui-même la
+  reprise. À retirer si un épisode démarre ailleurs que prévu.
+
+### Limites connues
+
+- `[` et `]` (raccourci `speed` d'upstream) restent à ±0,25, bornés à 0,25-2.
+- À chaque chargement, l'indicateur d'upstream peut afficher le zoom
+  (« Ajuster » de l'`unload`, puis celui appliqué).
+- Hors coquille (navigateur), rien ne change : ni vitesse de départ ni zoom
+  par défaut appliqués par le fork.
+
+### Tester en local
+
+Le launcher installé (`%LOCALAPPDATA%\StremioAutosync`) remplace toute UI locale
+par la release `latest` au démarrage : un build local se teste avec le service
+du dépôt, qui sert aussi l'UI. Fermer d'abord Stremio Autosync (ports 80 et
+11488 libres, ne jamais tuer le launcher installé sans demander), puis :
+
+```powershell
+pnpm build
+$env:AUTOSYNC_UI_ROOT = "$PWD\build"
+autosync-service\scripts\run.ps1
+```
+
+Dans un autre terminal, la coquille officielle sur cette UI (variable pour ce
+processus seulement) :
+
+```powershell
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--unsafely-treat-insecure-origin-as-secure=http://local.strem.io'
+& "$env:LOCALAPPDATA\Programs\Stremio\stremio-shell-ng.exe" --webui-url=http://local.strem.io/
+```
+
+### État
+
+Commits sur `autosync` (un par point), non poussés : à pousser après le test
+de l'utilisateur dans la coquille.
