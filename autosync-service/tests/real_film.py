@@ -20,6 +20,7 @@ its own schedule: the real network volume can be higher.
 from __future__ import annotations
 
 import argparse
+import logging
 import hashlib
 import json
 import statistics
@@ -110,7 +111,10 @@ def main() -> int:
     parser.add_argument("--variants", help="variantes à lancer, séparées par des virgules (défaut : toutes)")
     parser.add_argument("--audio-only", action="store_true", help="référence audio même s'il y a une piste texte")
     parser.add_argument("--audio-track", type=int, help="rang de la piste audio (0 = première)")
+    parser.add_argument("--log", action="store_true", help="journal du service sur la sortie d'erreur")
     args = parser.parse_args()
+    if args.log:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
     settings = load_settings()
     modes = [m for m in args.modes.split(",") if m]
@@ -201,7 +205,9 @@ def main() -> int:
             cost += sum(stage["read"].get("bytes", 0) for stage in result["stages"] if stage["name"] == "zones")
             run = {"variant": name, "degradation": description, "mode": mode, "stages": stages,
                    "readBytes": cost, "summary": summary(result), "warnings": result["warnings"],
-                   "error": measured, "seconds": round(elapsed, 1)}
+                   "error": measured, "seconds": round(elapsed, 1),
+                   "indexRead": result.get("indexRead"), "fullRead": result.get("fullRead"),
+                   "readMethods": {stage["name"]: stage["read"].get("method") for stage in result["stages"]}}
             report["runs"].append(run)
             print(f"{name:7s} {mode:8s} median {measured['medianAbsMs']} ms, max {measured['maxAbsMs']} ms,"
                   f" <=300 ms {measured['within300']:.0%} | {'>'.join(stages)} {cost / MIB:.0f} MiB"

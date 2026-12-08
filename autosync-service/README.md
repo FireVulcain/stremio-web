@@ -83,6 +83,28 @@ tient, ce qui place la coupure. Le toast donne le nombre de coupures, leur
 position approximative et le nombre d'extraits en plus. Si le budget est
 atteint, il le dit et propose l'analyse complète.
 
+**Lecture ciblée (Cues Matroska).** mkvmerge indexe chaque bloc d'une piste de
+sous-titres dans les Cues (position et durée). Quand la piste de référence y
+figure, le service lit l'index (quelques dizaines de Kio) puis seulement les
+blocs voulus, environ 1 Kio chacun, au lieu de toute la vidéo de la fenêtre :
+- extraits et localisation des coupures : toujours en lecture ciblée ; le budget
+  `cut_search_max_bytes` ne vaut alors plus que pour les fichiers non indexés ;
+- analyse complète : lecture ciblée ou ffmpeg selon l'estimation la plus courte
+  (taille / débit mesuré, contre nombre de requêtes x temps par requête, plafond
+  compris). Le rapport donne la décision et l'estimation (`fullRead`) ;
+- torrents (fichier servi par le streaming server local) : lecture ciblée pour les
+  extraits seulement, chaque lecture ramenant une pièce entière ;
+- fichiers non indexés (MP4, Cues absents) et repli audio : ffmpeg, comme avant.
+
+Règles pour les serveurs distants (debrid) : une seule connexion persistante, au
+plus `index_max_requests_per_s` requêtes (4) et `index_max_bytes_per_s` octets (4
+Mo) par seconde, attente exponentielle sur erreur ou coupure (et `Retry-After`
+respecté), puis retour à ffmpeg si le serveur refuse (statut 403, Range ignoré,
+erreurs répétées). User-Agent `autosync-service/<version>`, aucune rotation de
+connexions. Real-Debrid ne gère pas les requêtes multi-plages (il renvoie tout le
+fichier) : les plages partent une par une, et une réponse plus longue que demandé
+est coupée en fermant la connexion.
+
 Le mode `window` ne voit que le début : une coupure plus loin dans le film passe
 inaperçue, et le toast le rappelle.
 
@@ -167,7 +189,10 @@ d'environnement `AUTOSYNC_<NOM>`, par exemple `AUTOSYNC_PORT=11500` ou
 `AUTOSYNC_ALLOWED_ORIGINS=https://firevulcain.github.io,https://localhost:8080`.
 
 Réglages de lecture : `auto_full_max_bytes` (8 Go), `cut_search_max_bytes`
-(4 Go), `cut_search_precision_s` (60), `cut_search_max_shift_s` (120).
+(4 Go), `cut_search_precision_s` (60), `cut_search_max_shift_s` (120),
+`index_read` (lecture ciblée, oui), `index_max_requests_per_s` (4),
+`index_max_bytes_per_s` (4 Mo), `index_max_retries` (4), `index_backoff_s` (1),
+`assumed_throughput_bytes_per_s` (30 Mo/s, tant que rien n'est mesuré).
 
 ## Cache et logs
 
@@ -215,6 +240,15 @@ Tests unitaires de la mesure du ratio et du décalage (toutes les paires de fram
 Correction par zones sur `test.mkv` : candidats à deux coupures, en mode
 `samples` et en `auto` au-delà du garde-fou. Vérifie les deux coupures (à 1 min
 près), le placement des répliques et l'absence de ratio inventé.
+
+```powershell
+.venv\Scripts\python tests\run_index_cases.py
+```
+
+Lecture ciblée : mêmes répliques qu'ffmpeg sur chaque piste texte de `test.mkv`,
+puis un serveur HTTP local qui se comporte mal exprès (429, 403, Range ignoré,
+réponse trop longue) : nouvelle tentative, refus sans lire le corps, coupure de
+la connexion, plafond de débit, et retour à ffmpeg avec le même résultat.
 
 Repli audio (Windows uniquement, voix System.Speech). Le premier crée
 `test_audio.mkv` sans sous-titres, avec deux pistes audio : 0 rus par défaut (voix

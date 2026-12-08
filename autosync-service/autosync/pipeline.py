@@ -10,12 +10,13 @@ import logging
 import shutil
 import statistics
 import time
+import urllib.parse
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import align, audio, media, subs, zones
+from . import align, audio, media, mkvindex, subs, zones
 from .config import VERSION, Settings
 
 log = logging.getLogger("autosync.pipeline")
@@ -63,6 +64,9 @@ class SyncRequest:
     params: dict = field(default_factory=dict)
     sample_minutes_steps: list[float] = field(default_factory=list)
     auto_full_max_bytes: int = 0
+    # Per job, shared by the stage requests (dataclasses.replace keeps the same
+    # dict): range reader, Matroska index, measured throughput, decisions.
+    index_state: dict = field(default_factory=dict, compare=False, repr=False)
 
     def resolved(self, settings: Settings) -> "SyncRequest":
         if self.mode not in MODES:
@@ -155,26 +159,156 @@ def _to_player_time(cues: list[subs.Cue], start_time_ms: int) -> list[subs.Cue]:
     return cues
 
 
+def _is_local(url: str) -> bool:
+    """The streaming server on this machine (torrents): no rate cap, but each read
+    fetches whole pieces, so the targeted read only serves windows."""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _indexed(settings: Settings, request: SyncRequest, track: media.SubtitleTrack):
+    """(reader, index, track index) when this subtitle track is in the Matroska Cues, else None."""
+    state = request.index_state
+    if not settings.index_read or state.get("disabled"):
+        return None
+    video = request.video
+    try:
+        reader = state.get("reader")
+        if reader is None:
+            if video.allow_file and not video.url.startswith(("http://", "https://")):
+                reader = mkvindex.FileReader(video.url)
+            else:
+                reader = mkvindex.RangeReader(settings, video.url, capped=not _is_local(video.url))
+            state["reader"] = reader
+        index = state.get("index")
+        if index is None:
+            cache = state.get("cache_dir")
+            path = cache / f"{hashlib.sha256(video.key.encode()).hexdigest()[:32]}.mkvindex.json" if cache else None
+            index = mkvindex.MkvIndex.load(path) if path and path.is_file() else None
+            if index is None:
+                index = mkvindex.read_index(reader, settings.index_max_cues_bytes)
+                log.info("Matroska index: %s, read %d bytes in %d requests",
+                         [(t.number, t.codec, len(t.points)) for t in index.tracks], index.index_bytes,
+                         index.index_requests)
+                if path:
+                    index.save(path)
+            state["index"] = index
+        entry = index.track_for(track.sub_index, track.codec)
+        if entry is None:
+            log.info("track %s not indexed in the Cues: ffmpeg read", track.describe())
+            return None
+        return reader, index, entry
+    except (mkvindex.NotIndexed, mkvindex.ReadRefused, OSError, ValueError) as error:
+        state["disabled"] = f"{type(error).__name__}: {error}"
+        log.info("targeted read off for this job: %s", state["disabled"])
+        return None
+
+
+def _index_read(settings: Settings, request: SyncRequest, indexed, start_ms: int | None,
+                end_ms: int | None) -> tuple[list[subs.Cue], media.ReadStats] | None:
+    """Cues in [start_ms, end_ms) of container time through the index, or None if the server refuses."""
+    reader, index, entry = indexed
+    before = (reader.counters.bytes, reader.counters.requests)
+    try:
+        cues = mkvindex.read_cues(reader, index, entry, start_ms, end_ms, settings.index_coalesce_bytes)
+    except (mkvindex.ReadRefused, OSError, ValueError) as error:
+        request.index_state["disabled"] = f"{type(error).__name__}: {error}"
+        log.info("targeted read refused, back to ffmpeg: %s", request.index_state["disabled"])
+        return None
+    stats = media.ReadStats(reader.counters.bytes - before[0], reader.counters.requests - before[1])
+    request.index_state.setdefault("indexReads", media.ReadStats()).add(stats)
+    return cues, stats
+
+
+def _timed_extract(settings: Settings, request: SyncRequest, *args) -> media.ReadStats:
+    """ffmpeg extraction, timed to measure the throughput of the source."""
+    started = time.monotonic()
+    stats = media.extract_subtitle_window(settings, request.video.url, *args)
+    elapsed = time.monotonic() - started
+    if stats.bytes > 4_000_000 and elapsed > 0:
+        request.index_state.setdefault("throughput", []).append((stats.bytes, elapsed))
+    return stats
+
+
+def _full_read_decision(settings: Settings, request: SyncRequest, probe: media.ProbeResult, indexed) -> dict:
+    """Targeted or complete read of the whole track, from an estimate of both times."""
+    if indexed is None:
+        reason = request.index_state.get("disabled") or "piste non indexée"
+        return {"method": "ffmpeg", "reason": reason}
+    if _is_local(request.video.url):
+        return {"method": "ffmpeg", "reason": "torrent : lecture ciblée réservée aux extraits"}
+    reader, index, entry = indexed
+    measured = request.index_state.get("throughput") or []
+    if measured:
+        throughput = sum(b for b, _ in measured) / sum(t for _, t in measured)
+        source = "mesuré"
+    else:
+        throughput = settings.assumed_throughput_bytes_per_s
+        source = "supposé"
+    request_s = reader.counters.request_s if reader.counters.request_s is not None else settings.assumed_request_s
+    requests = mkvindex.count_reads(index, entry, settings.index_coalesce_bytes)
+    targeted_s = mkvindex.estimate(len(entry.points), requests, request_s, reader.capped, settings)
+    complete_s = probe.size_bytes / throughput if probe.size_bytes else None
+    method = "targeted" if complete_s is None or targeted_s < complete_s else "ffmpeg"
+    decision = {
+        "method": method,
+        "blocks": len(entry.points),
+        "requests": requests,
+        "requestMs": round(request_s * 1000),
+        "capped": reader.capped,
+        "targetedS": round(targeted_s, 1),
+        "completeS": round(complete_s, 1) if complete_s else None,
+        "throughputMBs": round(throughput / 1e6, 1),
+        "throughputSource": source,
+    }
+    log.info("full read: %s", decision)
+    return decision
+
+
 def _extract_reference(settings: Settings, request: SyncRequest, probe: media.ProbeResult,
                        track: media.SubtitleTrack, windows: list[tuple[int, int]] | None,
                        workdir: Path, progress: Progress, label: str) -> tuple[list[subs.Cue], list[media.ReadStats]]:
-    """Return the reference cues in player time and what each extraction read."""
+    """Return the reference cues in player time and what each extraction read.
+
+    An indexed track (Matroska Cues) is read block by block: always for windows,
+    and for the whole track when the estimate says it is faster (see
+    _full_read_decision). ffmpeg reads the rest, and takes over if the server
+    refuses the targeted reads.
+    """
     video = request.video
+    indexed = _indexed(settings, request, track)
     if windows is None:
         progress(f"{label} : extraction de la piste de référence")
+        decision = _full_read_decision(settings, request, probe, indexed)
+        request.index_state["fullRead"] = decision
+        if decision["method"] == "targeted":
+            progress(f"{label} : lecture ciblée de la piste ({decision['blocks']} blocs)")
+            result = _index_read(settings, request, indexed, None, None)
+            if result is not None:
+                return _to_player_time(result[0], probe.start_ms), [result[1]]
+            decision["fallback"] = request.index_state.get("disabled")
+            progress(f"{label} : extraction de la piste de référence")
         output = workdir / "reference_full.srt"
-        stats = media.extract_subtitle_window(settings, video.url, track, output, None, None,
-                                              probe.start_ms, video.allow_file)
+        stats = _timed_extract(settings, request, track, output, None, None, probe.start_ms, video.allow_file)
         return _to_player_time(subs.load_srt(output), probe.start_ms), [stats]
 
     cues: list[subs.Cue] = []
     reads: list[media.ReadStats] = []
     for number, (start_ms, duration_ms) in enumerate(windows, start=1):
         progress(f"{label} : fenêtre {number}/{len(windows)}")
-        output = workdir / f"reference_{number}.srt"
-        reads.append(media.extract_subtitle_window(settings, video.url, track, output, start_ms, duration_ms,
-                                                   probe.start_ms, video.allow_file))
-        window_cues = _to_player_time(subs.load_srt(output), probe.start_ms)
+        result = None
+        if indexed is not None and not request.index_state.get("disabled"):
+            # Cues that start up to 15 s before the window may still cover it.
+            begin = start_ms + probe.start_ms - MAX_ALIGN_CUE_MS
+            result = _index_read(settings, request, indexed, begin, start_ms + probe.start_ms + duration_ms)
+        if result is not None:
+            window_cues = _to_player_time(result[0], probe.start_ms)
+            reads.append(result[1])
+        else:
+            output = workdir / f"reference_{number}.srt"
+            reads.append(_timed_extract(settings, request, track, output, start_ms, duration_ms, probe.start_ms,
+                                        video.allow_file))
+            window_cues = _to_player_time(subs.load_srt(output), probe.start_ms)
         kept = subs.cues_in_range(window_cues, start_ms, start_ms + duration_ms)
         log.info("window %d: %d reference cues", number, len(kept))
         cues.extend(kept)
@@ -277,9 +411,13 @@ def _reference(settings: Settings, request: SyncRequest, workdir: Path, referenc
             track = media.choose_reference_track(probe.subtitles, request.exclude_reference_languages)
         if track is not None:
             log.info("reference track: %s", track.describe())
+            index_before = request.index_state.get("indexReads", media.ReadStats()).seeks
             reference, reads = _extract_reference(settings, request, probe, track, windows, workdir, progress, label)
+            index_requests = request.index_state.get("indexReads", media.ReadStats()).seeks - index_before
             read = {
                 "cached": False,
+                "method": "index" if index_requests else "ffmpeg",
+                "indexRequests": index_requests,
                 "probeBytes": probe.read.bytes,
                 "extractBytes": [stats.bytes for stats in reads],
                 "seeks": probe.read.seeks + sum(stats.seeks for stats in reads),
@@ -471,10 +609,13 @@ def _zones_stage(settings: Settings, request: SyncRequest, candidate: list[subs.
         return cues, sum(stats.bytes for stats in reads)
 
     window_ms = round((request.sample_minutes or request.sample_minutes_steps[0]) * 60_000)
+    # Read through the index, an extra window costs a few KiB: the byte budget
+    # only applies to files that are not indexed.
+    budget = (1 << 62) if _indexed(settings, request, track) is not None else settings.cut_search_max_bytes
     initial = [(s, l, subs.cues_in_range(reference["cues"], s, s + l)) for s, l in meta["windows"]]
     result = zones.correct_by_zones(settings, candidate, _for_alignment(candidate), initial, fetch,
                                     meta["durationMs"], window_ms, settings.cut_search_precision_s * 1000,
-                                    settings.cut_search_max_bytes, zone_dir,
+                                    budget, zone_dir,
                                     lambda step: progress(f"{label} : {step}"),
                                     settings.cut_search_max_shift_s * 1000)
     if result is None:
@@ -510,6 +651,17 @@ def _zones_stage(settings: Settings, request: SyncRequest, candidate: list[subs.
     return stage, result.corrected
 
 
+def _index_report(request: SyncRequest) -> dict | None:
+    state = request.index_state
+    reader = state.get("reader")
+    if reader is None and not state.get("disabled"):
+        return None
+    counters = reader.counters if reader is not None else mkvindex.ReadCounters()
+    return {"requests": counters.requests, "bytes": counters.bytes, "retries": counters.retries,
+            "requestMs": round(counters.request_s * 1000, 1) if counters.request_s is not None else None,
+            "disabled": state.get("disabled")}
+
+
 def _size(size_bytes: int | None) -> str:
     if not size_bytes:
         return "taille inconnue"
@@ -530,6 +682,17 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
     request.resolved(settings)
     started = time.monotonic()
     reference_cache.mkdir(parents=True, exist_ok=True)
+    request.index_state["cache_dir"] = reference_cache
+    try:
+        return _run_sync(settings, request, workdir, reference_cache, progress, started)
+    finally:
+        reader = request.index_state.get("reader")
+        if reader is not None:
+            reader.close()
+
+
+def _run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_cache: Path,
+              progress: Progress, started: float) -> tuple[dict, str]:
 
     progress("Lecture du sous-titre")
     candidate = _prepare_candidate(settings, request, workdir)
@@ -652,6 +815,8 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
         "read": {"bytes": sum(stage["read"]["bytes"] for stage in stages),
                  "cached": all(stage["read"].get("cached") for stage in stages)},
         "sizeBytes": meta.get("sizeBytes"),
+        "fullRead": request.index_state.get("fullRead"),
+        "indexRead": _index_report(request),
         "elapsedS": round(time.monotonic() - started, 2),
     }
     log.info("result: %s", json.dumps({k: report[k] for k in ("mode", "stage", "correction", "warnings")},

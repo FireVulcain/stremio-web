@@ -63,6 +63,19 @@ class Settings:
     cut_search_precision_s: int = 60
     # Largest offset change a cut may bring, from the global offset of the samples.
     cut_search_max_shift_s: int = 120
+    # Targeted read of an indexed subtitle track (Matroska Cues), see mkvindex.py.
+    index_read: bool = True
+    # Remote servers (debrid): one connection, at most this many requests and bytes per second.
+    index_max_requests_per_s: float = 4.0
+    index_max_bytes_per_s: int = 4_000_000
+    index_max_retries: int = 4
+    index_backoff_s: float = 1.0
+    index_timeout_s: int = 20
+    index_coalesce_bytes: int = 65_536
+    index_max_cues_bytes: int = 32_000_000
+    # Used to choose between a targeted and a complete read when nothing was measured yet.
+    assumed_throughput_bytes_per_s: int = 30_000_000
+    assumed_request_s: float = 0.2
 
     max_concurrent_jobs: int = 2
     max_queued_jobs: int = 8
