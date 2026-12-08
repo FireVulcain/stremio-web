@@ -25,9 +25,12 @@ par le bouton "Synchro auto (alass)" de ce fork (code dans `src/custom/autosync/
    positions), et alass aligne sur la détection de voix. Si le rang ne correspond
    pas (langue différente), le service prend la première piste de cette langue,
    sinon la piste par défaut. Une piste texte reste toujours prioritaire.
-   Précision attendue : environ 150 ms de biais (début des voix, amorce AAC),
-   contre quelques ms avec une piste texte. Le choix de la piste compte : un
-   doublage ou une voix off décalée donne un sous-titre calé sur elle.
+   Précision mesurée en analyse complète : 10 à 60 ms sur la vidéo de test,
+   60 à 100 ms sur un vrai épisode (en avance ou en retard selon les cas), contre
+   quelques ms avec une piste texte. Les extraits ne sont pas fiables en audio
+   sur un vrai film (musique et bruit autour de fenêtres courtes) : `auto` lance
+   directement l'analyse complète. Le choix de la piste compte : un doublage ou
+   une voix off décalée donne un sous-titre calé sur elle.
 
 Le résultat est un SRT servi sur `/result/<clé>.srt`.
 
@@ -35,7 +38,7 @@ Le résultat est un SRT servi sur `/result/<clé>.srt`.
 
 | Mode | Référence lue | alass | Usage |
 | --- | --- | --- | --- |
-| `auto` (défaut) | comme `samples`, puis toute la piste si une coupure apparaît ou si les extraits sont peu fiables | selon l'étape | usage courant |
+| `auto` (défaut) | comme `samples`, puis toute la piste si une coupure apparaît ou si les extraits sont peu fiables ; en repli audio, toute la piste d'emblée | selon l'étape | usage courant |
 | `samples` | 3 fenêtres de 2 min à 5 %, 48 % et 85 % de la vidéo, élargies à 4 min si besoin | sans coupures, détection du framerate | analyse rapide seule |
 | `window` | les 15 premières minutes | sans coupures, détection du framerate | flux où le seek ne marche pas |
 | `full` | toute la piste | avec coupures | montages différents ; lit tout le fichier |
@@ -47,6 +50,15 @@ probable), ou si les répliques correspondent mal, `auto` passe directement à
 l'analyse complète. Elle n'est pas lancée d'office si le fichier dépasse
 `auto_full_max_bytes` (8 Go par défaut) : le toast la propose avec la taille à
 lire. Chaque étape s'affiche dans un toast.
+
+En repli audio, `auto` lance l'analyse complète sans passer par les extraits,
+avec le même garde-fou : au-delà de `auto_full_max_bytes`, il fait les extraits
+et le toast prévient qu'ils sont peu fiables et propose le complet avec la taille.
+En modes `samples` et `window` choisis à la main, le toast prévient aussi que le
+résultat audio est peu fiable.
+
+Une réplique dont le début corrigé tombe avant 0 commence à 0 (elle est retirée
+si sa fin tombe aussi avant 0). Aucune n'est retirée ni déplacée en fin de film.
 
 Les répliques de plus de 15 s (génériques de release, panneaux) sont exclues du
 calage : alass les prendrait pour de la parole. Elles reçoivent la correction de
@@ -200,3 +212,19 @@ rapport : erreur résiduelle par réplique (médiane, P90, max) et volume lu par
 (probe, ouverture et seek, lecture).
 `tests\serve_media.py` sert un dossier en HTTP avec support des Range, pour tester
 comme un flux distant.
+
+### Rejouer des cas réels sans la vidéo
+
+```powershell
+.venv\Scripts\python tests\replay_cases.py
+```
+
+Chaque dossier de `data\real-tests\` qui a un `case.json` est rejoué depuis la
+référence que le service avait extraite (`reference.srt` pour les fenêtres d'une
+piste texte, `reference.wav` pour l'audio complet) et le sous-titre candidat
+(`candidate.srt`). Le script vérifie qu'aucune réplique n'est perdue, envoyée
+après la fin ou écrasée à 0, puis mesure fenêtre par fenêtre l'écart avec la
+référence texte, ou l'écart entre le début des répliques et le début du son
+(fins de silence de ffmpeg `silencedetect`). Repère : des sous-titres calés à la
+main démarrent environ 80 ms avant ce début de son (mesuré sur un épisode avec
+sa piste russe). Cas actuels : les deux tests à l'œil du 8 décembre 2026.

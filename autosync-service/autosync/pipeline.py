@@ -221,8 +221,31 @@ def _stage_label(name: str, minutes: float | None, request: SyncRequest) -> str:
     return f"Extraits ({len(request.sample_positions)} × {_format_minutes(minutes)} min)"
 
 
+def _auto_kind(settings: Settings, request: SyncRequest, reference_cache: Path,
+               progress: Progress) -> tuple[str, int | None, media.ProbeResult | None]:
+    """For auto: which reference the video gives ("subtitles" or "audio"), its size,
+    and the probe when one was needed (handed over to the first stage).
+
+    Audio samples are not reliable on real films (music and noise around 3 short
+    windows mislead the voice detection), so auto plans the full analysis
+    directly when the reference is the audio.
+    """
+    first = dataclasses.replace(request, mode="samples", sample_minutes=request.sample_minutes_steps[0])
+    for cached in (first, dataclasses.replace(request, mode="full")):
+        meta_path = reference_cache / f"{cached.reference_key()}.json"
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            return meta["method"], meta.get("sizeBytes"), None
+    progress("Analyse de la vidéo")
+    probe = media.probe(settings, request.video.url, request.video.allow_file)
+    track = None
+    if request.reference_kind != "audio":
+        track = media.choose_reference_track(probe.subtitles, request.exclude_reference_languages)
+    return ("subtitles" if track is not None else "audio"), probe.size_bytes, probe
+
+
 def _reference(settings: Settings, request: SyncRequest, workdir: Path, reference_cache: Path,
-               progress: Progress, label: str) -> tuple[dict, dict, dict]:
+               progress: Progress, label: str, probe: media.ProbeResult | None = None) -> tuple[dict, dict, dict]:
     """Return (reference, meta, what was read for it).
 
     reference is {"kind": "subtitles", "cues": [...]} (text track, preferred) or
@@ -239,10 +262,12 @@ def _reference(settings: Settings, request: SyncRequest, workdir: Path, referenc
         log.info("reference cache hit %s (%s)", ref_key, label)
         return {"kind": "subtitles", "cues": subs.load_srt(ref_srt)}, meta, read
 
-    probe = None
-    if meta is None or meta["method"] != "audio":
-        progress(f"{label} : analyse de la vidéo")
-        probe = media.probe(settings, request.video.url, request.video.allow_file)
+    if meta is not None and meta["method"] == "audio":
+        probe = None
+    else:
+        if probe is None:
+            progress(f"{label} : analyse de la vidéo")
+            probe = media.probe(settings, request.video.url, request.video.allow_file)
         log.info("probe: duration %s ms, size %s, %d subtitle tracks, %d audio tracks",
                  probe.duration_ms, probe.size_bytes, len(probe.subtitles), len(probe.audio))
         windows = _plan_windows(request.mode, probe.duration_ms, request)
@@ -429,24 +454,35 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
     progress("Lecture du sous-titre")
     candidate = _prepare_candidate(settings, request, workdir)
 
-    plan: list[tuple[str, SyncRequest]] = []
-    if request.mode in ("auto", "samples"):
+    plan: list[tuple[str, SyncRequest, str]] = []
+    probe = None
+    audio_full_skipped = None
+    if request.mode == "auto":
+        kind, size_bytes, probe = _auto_kind(settings, request, reference_cache, progress)
+        if kind == "audio":
+            if size_bytes and size_bytes > request.auto_full_max_bytes:
+                audio_full_skipped = size_bytes
+                log.info("auto, audio reference: full analysis skipped, %s > %s bytes",
+                         size_bytes, request.auto_full_max_bytes)
+            else:
+                plan.append(("full", dataclasses.replace(request, mode="full"), "Analyse complète (repli audio)"))
+    if not plan and request.mode in ("auto", "samples"):
         for minutes in request.sample_minutes_steps:
             plan.append((f"samples-{_format_minutes(minutes)}",
-                         dataclasses.replace(request, mode="samples", sample_minutes=minutes)))
-    else:
-        plan.append((request.mode, request))
+                         dataclasses.replace(request, mode="samples", sample_minutes=minutes),
+                         _stage_label("samples", minutes, request)))
+    elif not plan:
+        plan.append((request.mode, request, _stage_label(request.mode, None, request)))
 
     stages: list[dict] = []
     best: tuple[dict, list[subs.Cue], dict] | None = None
     meta: dict = {}
-    for index, (name, stage_request) in enumerate(plan):
-        minutes = stage_request.sample_minutes
-        label = _stage_label(request.mode if name in ("window", "full") else "samples", minutes, request)
+    for index, (name, stage_request, label) in enumerate(plan):
         progress(f"{label}", stage=name)
         stage_dir = workdir / name
         stage_dir.mkdir(exist_ok=True)
-        reference, meta, read = _reference(settings, stage_request, stage_dir, reference_cache, progress, label)
+        reference, meta, read = _reference(settings, stage_request, stage_dir, reference_cache, progress, label,
+                                           probe if index == 0 else None)
         result, corrected = _align(settings, stage_request, candidate, reference, meta, stage_dir, progress, label)
         stages.append({"name": name, "label": label, "read": read, **result})
         if corrected:
@@ -463,7 +499,10 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
 
     warnings: list[str] = []
     last = stages[-1]
-    if request.mode == "auto" and last["issues"]:
+    if audio_full_skipped:
+        warnings.append("Repli audio : les extraits sont peu fiables, analyse complète conseillée "
+                        f"(mode Complet, environ {_size(audio_full_skipped)} à lire).")
+    elif request.mode == "auto" and last["issues"] and last["name"] != "full":
         size_bytes = meta.get("sizeBytes")
         reason = "coupure probable" if "cut" in last["issues"] else "confiance faible sur les extraits"
         if size_bytes and size_bytes > request.auto_full_max_bytes:
@@ -491,6 +530,8 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
             warnings.append("Décalages différents selon les fenêtres : résultat à vérifier.")
     elif "cut" in issues and request.mode != "auto":
         warnings.append("Décalages différents selon les fenêtres : coupures probables, essaie l'analyse complète.")
+    if meta["method"] == "audio" and final["name"] != "full" and not audio_full_skipped:
+        warnings.append("Repli audio : résultat peu fiable dans ce mode, préfère l'analyse complète.")
     if "lowMatch" in issues and not any("confiance" in w for w in warnings):
         warnings.append("Correspondance faible sur une partie de la vidéo : résultat à vérifier.")
 
@@ -524,7 +565,10 @@ def summary(report: dict) -> str:
         method = "sous-titres intégrés"
     else:
         reference = report.get("reference") or {}
-        method = f"audio ({reference.get('language') or reference.get('title') or 'piste ' + str(reference.get('audioIndex', 0) + 1)})"
+        language = reference.get("language")
+        name = (language if language and language != "und" else None) or reference.get("title") \
+            or f"piste {reference.get('audioIndex', 0) + 1}"
+        method = f"audio ({name})"
     parts = [method, report.get("stageLabel", "").lower() or report["mode"]]
     offset = correction["offsetMs"] / 1000
     parts.append(f"décalage {offset:+.2f} s".replace(".", ","))

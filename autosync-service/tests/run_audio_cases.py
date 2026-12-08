@@ -15,6 +15,7 @@ python tests/run_audio_cases.py [MEDIA_DIR]
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 import sys
@@ -43,14 +44,17 @@ def main() -> int:
     failures = 0
     with tempfile.TemporaryDirectory() as cache_dir:
         cache = Path(cache_dir)
-        cases = [(name, mode, 1) for name in expected for mode in ("auto", "full")]
-        cases += [("offset", "samples", 0), ("offset", "samples", None)]
-        for name, mode, ordinal in cases:
+        # Audio: auto goes straight to the full analysis; samples are only run when
+        # asked (with a warning) or when the file is over the auto size limit.
+        cases = [(name, mode, 1, False) for name in expected for mode in ("auto", "full")]
+        cases += [("offset", "samples", 0, False), ("offset", "samples", None, False), ("offset", "auto", 1, True)]
+        for name, mode, ordinal, over_limit in cases:
             truth = expected[name]
             audio = None if ordinal is None else {"ordinal": ordinal, "lang": ["rus", "kor"][ordinal]}
             request = SyncRequest(video=video, subtitle=(media / f"{name}.srt").read_bytes(), mode=mode, audio=audio)
             with tempfile.TemporaryDirectory() as workdir:
-                report, _ = run_sync(settings, request, Path(workdir), cache)
+                run_settings = dataclasses.replace(settings, auto_full_max_bytes=1_000) if over_limit else settings
+                report, _ = run_sync(run_settings, request, Path(workdir), cache)
             correction = report["correction"]
             problems = []
             # Track 0 (and the default track, which is track 0) speaks 1.5 s late.
@@ -69,8 +73,14 @@ def main() -> int:
             if abs(error) > TOLERANCE_MS:
                 problems.append(f"offset {main_offset} != {truth['offsetMs'] + late}")
             stages = ">".join(stage["name"] for stage in report["stages"])
+            want_stages = "samples-2" if mode == "samples" or over_limit else "full"
+            if stages != want_stages:
+                problems.append(f"stages {stages} != {want_stages}")
+            audio_warning = any(w.startswith("Repli audio") for w in report["warnings"])
+            if audio_warning != (want_stages != "full"):
+                problems.append(f"warnings {report['warnings']}")
             failures += bool(problems)
-            print(f"{'OK  ' if not problems else 'FAIL'} {name:10s} {mode:8s} a:{ordinal} {summary(report)} | {stages}"
+            print(f"{'OK  ' if not problems else 'FAIL'} {name:10s} {mode + ('>8Go' if over_limit else ''):8s} a:{ordinal} {summary(report)} | {stages}"
                   f" | erreur {error:+d} ms | {report['elapsedS']} s {'; '.join(problems)}")
     print("all passed" if failures == 0 else f"{failures} failure(s)")
     return 1 if failures else 0
