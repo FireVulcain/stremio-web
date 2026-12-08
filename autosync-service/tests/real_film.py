@@ -175,7 +175,9 @@ def main() -> int:
             (out / "results" / f"{name}.{mode}.srt").write_text(srt, encoding="utf-8")
             measured = errors(truth, parse_srt(srt))
             for stage in result["stages"]:
-                if not stage["read"].get("cached") and stage["name"] not in stage_reads:
+                if stage["read"].get("cached"):
+                    stage["read"] = stage["read"].get("firstRead") or stage["read"]
+                if stage["read"].get("extractBytes") is not None and stage["name"] not in stage_reads:
                     windows = [(w["startMs"], w["durationMs"]) for w in stage["windows"] or []]
                     seek = sum(open_seek_bytes(settings, args.url, (w[0] + probe.start_ms) / 1000) for w in windows)
                     stage_reads[stage["name"]] = {**stage["read"], "openSeekBytes": seek, "windows": windows}

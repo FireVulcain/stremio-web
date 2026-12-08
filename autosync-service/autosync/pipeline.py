@@ -219,7 +219,9 @@ def _reference(settings: Settings, request: SyncRequest, workdir: Path, referenc
     ref_meta = reference_cache / f"{ref_key}.json"
     if ref_srt.is_file() and ref_meta.is_file():
         log.info("reference cache hit %s (%s)", ref_key, label)
-        return subs.load_srt(ref_srt), json.loads(ref_meta.read_text(encoding="utf-8")), {"cached": True, "bytes": 0}
+        meta = json.loads(ref_meta.read_text(encoding="utf-8"))
+        # firstRead: what extracting this reference cost when it was not cached.
+        return subs.load_srt(ref_srt), meta, {"cached": True, "bytes": 0, "firstRead": meta.get("read")}
 
     progress(f"{label} : analyse de la vidéo")
     probe = media.probe(settings, request.video.url, request.video.allow_file)
@@ -360,6 +362,11 @@ def run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference_
         if corrected:
             best = (stages[-1], corrected, meta)
         if not result["issues"]:
+            break
+        # Wider windows only help when the short ones hold too few cues. Windows
+        # that disagree with enough cues each point to a cut: widening would read
+        # more for nothing, auto goes straight to the full analysis.
+        if "fewCues" not in result["issues"]:
             break
         if index + 1 < len(plan):
             log.info("%s not trustworthy (%s): widening", label, result["issues"])

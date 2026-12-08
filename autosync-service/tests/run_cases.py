@@ -65,14 +65,20 @@ def main() -> int:
                     main_offset = correction["segments"][0]["offset_ms"]
                     if report["warnings"]:
                         problems.append("full output still inconsistent")
-                elif mode == "samples" and not report["warnings"]:
-                    problems.append("cut not flagged")
+                elif mode == "samples":
+                    if not report["warnings"]:
+                        problems.append("cut not flagged")
+                    # Without the full analysis, one offset fits one side of the cut:
+                    # either side is acceptable once the cut is flagged.
+                    after_cut = expected_offset - truth.get("cutShiftMs", 6000)
+                    if abs(main_offset - after_cut) <= OFFSET_TOLERANCE_MS:
+                        main_offset = expected_offset
                 # window mode: the cut is after the window, nothing to detect.
             if abs(main_offset - expected_offset) > OFFSET_TOLERANCE_MS:
                 problems.append(f"offset {main_offset} != {expected_offset}")
             stages = [stage["name"] for stage in report["stages"]]
             if mode == "auto":
-                expected_stages = ["samples-2", "samples-4", "full"] if "splitAtMs" in truth else ["samples-2"]
+                expected_stages = ["samples-2", "full"] if "splitAtMs" in truth else ["samples-2"]
                 if stages != expected_stages:
                     problems.append(f"stages {stages} != {expected_stages}")
             status = "OK  " if not problems else "FAIL"

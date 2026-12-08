@@ -32,12 +32,13 @@ Le résultat est un SRT servi sur `/result/<clé>.srt`.
 | `window` | les 15 premières minutes | sans coupures, détection du framerate | flux où le seek ne marche pas |
 | `full` | toute la piste | avec coupures | montages différents ; lit tout le fichier |
 
-Les extraits sont jugés peu fiables quand une fenêtre a moins de 8 répliques de
-référence (ou moins de 25 en tout), quand les fenêtres donnent des décalages
-différents de plus de 400 ms (coupure probable), ou quand les répliques
-correspondent mal. En `auto`, l'analyse complète n'est pas lancée d'office si le
-fichier dépasse `auto_full_max_bytes` (8 Go par défaut) : le toast la propose avec
-la taille à lire. Chaque étape s'affiche dans un toast.
+Les extraits de 2 min ne sont élargis à 4 min que si une fenêtre a moins de 8
+répliques de référence (ou moins de 25 en tout). Si les fenêtres donnent des
+décalages différents de plus de 400 ms avec assez de répliques chacune (coupure
+probable), ou si les répliques correspondent mal, `auto` passe directement à
+l'analyse complète. Elle n'est pas lancée d'office si le fichier dépasse
+`auto_full_max_bytes` (8 Go par défaut) : le toast la propose avec la taille à
+lire. Chaque étape s'affiche dans un toast.
 
 Les répliques de plus de 15 s (génériques de release, panneaux) sont exclues du
 calage : alass les prendrait pour de la parole. Elles reçoivent la correction de
