@@ -40,6 +40,7 @@ const useVideo = require('./useVideo');
 const { default: useAudio } = require('./useAudio');
 const { default: useSubtitles } = require('./useSubtitles');
 const { useAlassSync } = require('stremio/custom/autosync'); // fork: alass sync, see CUSTOM.md
+const { usePersoVideo } = require('stremio/custom/perso'); // fork: perso, see CUSTOM.md
 const styles = require('./styles');
 const Video = require('./Video');
 const { default: Indicator } = require('./Indicator/Indicator');
@@ -83,7 +84,7 @@ const Player = () => {
     const isTorrent = typeof player.selected?.stream.infoHash === 'string' ||
         player.selected?.stream.url?.startsWith('magnet:') === true;
     const streamingServerOffline = streamingServer.settings?.type === 'Err';
-    const video = useVideo();
+    const video = usePersoVideo(useVideo(), player.streamState?.videoScale); // fork: perso, see CUSTOM.md
     const videoLoading = video.state.buffering || !video.state.loaded;
     const loadingStatisticsEnabled = settings.playerLoadingStatistics === true;
     const statistics = useStatistics(player, streamingServer, loadingStatisticsEnabled && videoLoading ? 1000 : 5000);
@@ -406,7 +407,7 @@ const Player = () => {
 
     const onPlaybackSpeedChanged = React.useCallback((speed) => {
         video.setPlaybackSpeed(speed);
-        streamStateChanged({ playbackSpeed: speed });
+        // fork: perso, the speed is not kept in the stream state, see CUSTOM.md
     }, [video.setPlaybackSpeed, streamStateChanged]);
 
     const onVideoScaleChanged = React.useCallback(() => {
@@ -707,14 +708,7 @@ const Player = () => {
         }
     }, [player.title, video.state.manifest, video.setMediaTitle]);
 
-    React.useEffect(() => {
-        const speed = player.streamState?.playbackSpeed;
-        if (video.state.stream === null || !video.state.manifest?.props.includes('playbackSpeed') || typeof speed !== 'number') {
-            return;
-        }
-
-        video.setPlaybackSpeed(speed);
-    }, [player.streamState?.playbackSpeed, video.state.manifest, video.state.stream, video.setPlaybackSpeed]);
+    // fork: perso, no stored speed applied on load (usePersoVideo sets mpv.conf's), see CUSTOM.md
 
     React.useEffect(() => {
         if (!Array.isArray(video.state.audioTracks) || video.state.audioTracks.length === 0) {
