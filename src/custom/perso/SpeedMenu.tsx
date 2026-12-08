@@ -1,15 +1,17 @@
 // Fork addition: speed menu in steps of 0.1, from 0.5 to 3. See CUSTOM.md.
 //
 // Same props as the upstream SpeedMenu, which the Player imports from here.
-// Buttons are laid out one row per whole number and one column per tenth, so
-// 0.5, 1.5 and 2.5 sit in the same column.
+// From top to bottom: the current speed between - and + (0.1 each), the
+// slider, then one row of presets ending with "Défaut", the start speed read
+// from mpv.conf (see readDefaultSpeed), shown only when it is known.
 
-import React, { forwardRef, memo, useCallback } from 'react';
+import React, { forwardRef, memo, useCallback, useMemo } from 'react';
 import classNames from 'classnames';
 import { useTranslation } from 'react-i18next';
+import Icon from '@stremio/stremio-icons/react';
 import { Button } from 'stremio/components';
 import Slider from 'stremio/components/Slider';
-import { formatSpeed, MAX_SPEED, MIN_SPEED, RATES, roundSpeed, sameSpeed, SPEED_STEP } from './speed';
+import { formatRate, formatSpeed, MAX_SPEED, MIN_SPEED, PRESETS, readDefaultSpeed, roundSpeed, sameSpeed, sessionStore, SPEED_STEP, stepSpeed } from './speed';
 import styles from './SpeedMenu.less';
 
 type Props = {
@@ -18,13 +20,10 @@ type Props = {
     onPlaybackSpeedChanged?: (speed: number) => void,
 };
 
-const gridPlace = (rate: number) => {
-    const tenths = Math.round(rate * 10);
-    return { gridRow: Math.floor(tenths / 10) + 1, gridColumn: (tenths % 10) + 1 };
-};
-
 const SpeedMenu = forwardRef<HTMLDivElement, Props>(({ className, playbackSpeed, onPlaybackSpeedChanged }, ref) => {
     const { t } = useTranslation();
+    // The menu is mounted each time it opens, so this is read afresh.
+    const defaultSpeed = useMemo(() => readDefaultSpeed(sessionStore()), []);
 
     const onMouseDown = useCallback((event: React.MouseEvent) => {
         (event.nativeEvent as MouseEvent & { speedMenuClosePrevented?: boolean }).speedMenuClosePrevented = true;
@@ -36,9 +35,20 @@ const SpeedMenu = forwardRef<HTMLDivElement, Props>(({ className, playbackSpeed,
         }
     }, [onPlaybackSpeedChanged]);
 
+    const onDecrease = useCallback(() => {
+        if (playbackSpeed !== null) onSpeedChanged(stepSpeed(playbackSpeed, -1));
+    }, [playbackSpeed, onSpeedChanged]);
+
+    const onIncrease = useCallback(() => {
+        if (playbackSpeed !== null) onSpeedChanged(stepSpeed(playbackSpeed, 1));
+    }, [playbackSpeed, onSpeedChanged]);
+
     const onSpeedButtonClick = useCallback((event: React.MouseEvent<HTMLElement>) => {
         onSpeedChanged(Number(event.currentTarget.dataset.rate));
     }, [onSpeedChanged]);
+
+    const decreaseDisabled = playbackSpeed === null || playbackSpeed <= MIN_SPEED;
+    const increaseDisabled = playbackSpeed === null || playbackSpeed >= MAX_SPEED;
 
     return (
         <div ref={ref} className={classNames(className, styles['speed-menu-container'])} onMouseDown={onMouseDown}>
@@ -46,34 +56,59 @@ const SpeedMenu = forwardRef<HTMLDivElement, Props>(({ className, playbackSpeed,
                 {t('PLAYBACK_SPEED')}
             </div>
             <div className={styles['main-container']}>
-                <div className={styles['top-container']}>
-                    <div className={styles['speed-title']}>
-                        {playbackSpeed !== null ? `${formatSpeed(playbackSpeed)}x` : null}
+                <div className={styles['stepper']}>
+                    <Button
+                        className={classNames(styles['step-button'], { 'disabled': decreaseDisabled })}
+                        title={'-0,1'}
+                        onClick={onDecrease}
+                    >
+                        <Icon className={styles['icon']} name={'remove'} />
+                    </Button>
+                    <div className={styles['speed-value']}>
+                        {playbackSpeed !== null ? `${formatSpeed(playbackSpeed)}x` : '--'}
                     </div>
-                    <Slider
-                        className={styles['slider']}
-                        value={playbackSpeed}
-                        minimumValue={MIN_SPEED}
-                        maximumValue={MAX_SPEED}
-                        stepValue={SPEED_STEP}
-                        onSlide={onSpeedChanged}
-                        onComplete={onSpeedChanged}
-                    />
+                    <Button
+                        className={classNames(styles['step-button'], { 'disabled': increaseDisabled })}
+                        title={'+0,1'}
+                        onClick={onIncrease}
+                    >
+                        <Icon className={styles['icon']} name={'add'} />
+                    </Button>
                 </div>
+                <Slider
+                    className={styles['slider']}
+                    value={playbackSpeed}
+                    minimumValue={MIN_SPEED}
+                    maximumValue={MAX_SPEED}
+                    stepValue={SPEED_STEP}
+                    onSlide={onSpeedChanged}
+                    onComplete={onSpeedChanged}
+                />
                 <div className={styles['options-container']}>
                     {
-                        RATES.map((rate) => (
+                        PRESETS.map((rate) => (
                             <Button
                                 key={rate}
                                 className={classNames(styles['speed-button'], { [styles['active']]: sameSpeed(rate, playbackSpeed) })}
-                                style={gridPlace(rate)}
-                                title={`${formatSpeed(rate)}x`}
                                 data-rate={rate}
                                 onClick={onSpeedButtonClick}
                             >
-                                {formatSpeed(rate)}
+                                {`${formatRate(rate)}x`}
                             </Button>
                         ))
+                    }
+                    {
+                        defaultSpeed !== null ?
+                            <Button
+                                className={classNames(styles['speed-button'], styles['default-button'], { [styles['active']]: sameSpeed(defaultSpeed, playbackSpeed) })}
+                                title={'Vitesse de départ, celle de mpv.conf'}
+                                data-rate={defaultSpeed}
+                                onClick={onSpeedButtonClick}
+                            >
+                                {`Défaut ${formatRate(defaultSpeed)}x`}
+                            </Button>
+                            :
+                            null
                     }
                 </div>
             </div>

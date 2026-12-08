@@ -1,4 +1,5 @@
-// Fork addition: the upstream SpeedMenu styles, with a grid of 0.1 steps. See CUSTOM.md.
+// Fork addition: the upstream SpeedMenu styles, with a -/+ stepper (in the
+// look of the subtitles menu's Stepper) and one row of presets. See CUSTOM.md.
 
 @import (reference) '~@stremio/stremio-colors/less/stremio-colors.less';
 
@@ -25,17 +26,41 @@
         display: flex;
         flex-direction: column;
         flex: 1;
-        padding-bottom: 1rem;
+        gap: 0.5rem;
+        padding: 0 1rem 1rem;
 
-        .top-container {
-            display: flex;
-            flex-direction: column;
+        .stepper {
             flex: none;
-            min-height: 3rem;
-            gap: 0.5rem;
-            padding: 0.5rem 0;
+            display: flex;
+            flex-direction: row;
+            align-items: center;
+            border-radius: 3.5rem;
+            background: var(--surface-background-color);
 
-            .speed-title {
+            .step-button {
+                flex: none;
+                width: 3.5rem;
+                height: 3.5rem;
+                padding: 1rem;
+                border-radius: 100%;
+                background-color: var(--surface-background-color);
+
+                &:global(.disabled) {
+                    opacity: 0.4;
+                    pointer-events: none;
+                }
+
+                .icon {
+                    display: block;
+                    width: 100%;
+                    height: 100%;
+                    color: var(--foreground-color-primary);
+                }
+            }
+
+            .speed-value {
+                flex: 1;
+                font-size: 1.2rem;
                 font-weight: 700;
                 text-align: center;
                 color: var(--foreground-color-primary);
@@ -50,7 +75,7 @@
             flex: none;
             min-height: calc(var(--thumb-size) * 2);
             align-self: stretch;
-            margin: 0.5rem var(--thumb-size) 0;
+            margin: 0.5rem var(--thumb-size);
             position: relative;
 
             .slider-thumb {
@@ -74,17 +99,18 @@
             }
         }
 
-        // One row per whole number, one column per tenth (placed inline).
         .options-container {
-            display: grid;
-            grid-template-columns: repeat(10, minmax(0, 1fr));
+            display: flex;
+            flex-direction: row;
             gap: 0.25rem;
-            padding: 0 1rem;
 
             .speed-button {
-                padding: 0.2rem 0;
+                flex: 1 1 0;
+                min-width: 0;
+                padding: 0.4rem 0.25rem;
                 border-radius: var(--border-radius);
                 text-align: center;
+                white-space: nowrap;
                 color: var(--foreground-color-primary);
                 font-variant-numeric: tabular-nums;
                 transition: background-color 150ms ease, color 150ms ease;
@@ -96,6 +122,19 @@
                 &.active {
                     background-color: var(--surface-background-color);
                     color: var(--accent-background-color);
+                }
+            }
+
+            // Set apart from the presets, and wider: it carries its value.
+            // Filled at rest, ringed in the accent colour when it is the speed.
+            .default-button {
+                flex: 1.8 1 0;
+                margin-left: 0.5rem;
+                background-color: var(--surface-background-color);
+
+                &.active {
+                    font-weight: 700;
+                    box-shadow: inset 0 0 0 2px var(--accent-background-color);
                 }
             }
         }

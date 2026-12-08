@@ -30,13 +30,10 @@ const memoryStorage = (initial = {}) => {
     };
 };
 
-describe('speed menu rates', () => {
-    it('lists every tenth from 0.5 to 3', () => {
-        expect(speed.RATES).toHaveLength(26);
-        expect(speed.RATES[0]).toBe(0.5);
-        expect(speed.RATES[25]).toBe(3);
-        expect(speed.RATES).toContain(1.4);
-        expect(speed.RATES.every((rate) => Math.round(rate * 10) / 10 === rate)).toBe(true);
+describe('speed menu presets', () => {
+    it('stay within the slider range', () => {
+        expect(speed.PRESETS).toEqual([1, 1.25, 1.5, 2]);
+        expect(speed.PRESETS.every((rate) => rate >= speed.MIN_SPEED && rate <= speed.MAX_SPEED)).toBe(true);
     });
 });
 
@@ -64,6 +61,14 @@ describe('formatSpeed', () => {
         expect(speed.formatSpeed(1)).toBe('1,0');
         expect(speed.formatSpeed(1.25)).toBe('1,25');
         expect(speed.formatSpeed(1.4000000000000001)).toBe('1,4');
+    });
+});
+
+describe('formatRate', () => {
+    it('drops a trailing ,0 for preset labels', () => {
+        expect(speed.formatRate(1)).toBe('1');
+        expect(speed.formatRate(1.25)).toBe('1,25');
+        expect(speed.formatRate(1.4)).toBe('1,4');
     });
 });
 

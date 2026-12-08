@@ -8,11 +8,8 @@ export const SPEED_STEP = 0.1;
 // the float noise of repeated 0.1 steps (1.4 + 0.1 = 1.5000000000000002).
 export const roundSpeed = (speed: number) => Math.round(speed * 100) / 100;
 
-// 0.5, 0.6, ... 3: the speed menu's buttons.
-export const RATES: number[] = Array.from(
-    { length: Math.round((MAX_SPEED - MIN_SPEED) / SPEED_STEP) + 1 },
-    (_, index) => roundSpeed(MIN_SPEED + index * SPEED_STEP),
-);
+// The speed menu's presets, next to its "Défaut" button.
+export const PRESETS: number[] = [1, 1.25, 1.5, 2];
 
 export const isValidSpeed = (value: unknown): value is number =>
     typeof value === 'number' && Number.isFinite(value) && value > 0;
@@ -27,6 +24,10 @@ export const stepSpeed = (speed: number, direction: 1 | -1) =>
 // "1,5" / "1,0" / "1,25": French decimal comma, at least one decimal.
 export const formatSpeed = (speed: number) =>
     roundSpeed(speed).toLocaleString('fr-FR', { minimumFractionDigits: 1, maximumFractionDigits: 2 });
+
+// "1" / "1,25": the same without a trailing ",0", for preset labels.
+export const formatRate = (speed: number) =>
+    roundSpeed(speed).toLocaleString('fr-FR', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 
 // The speed every video starts at: mpv's own speed when this shell session
 // began, that is the `speed=` line of mpv.conf (or 1 without one). It is the
