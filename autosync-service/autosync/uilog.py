@@ -37,6 +37,11 @@ EVENTS = frozenset({
     "error",               # error shown to the user
     "aborted",             # run cancelled (new click, other video): phase reached
     "audio-selected",      # perso: audio track picked at load (tracks seen, choice, reason)
+    "best-start",          # Meilleur FR: trigger (auto or click), French candidates offered and asked
+    "best-skipped",        # Meilleur FR not run: no candidate, not indexed, manual choice first...
+    "best-candidate",      # one candidate as scored: rank, origin, score, match, coverage, correction
+    "best-chosen",         # the winner: rank, kept as is or corrected, selected or not
+    "best-error",          # search failed
 })
 
 JOB_ID = re.compile(r"^[0-9a-f]{8,32}$")

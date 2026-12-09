@@ -7,6 +7,7 @@ import { Group, Row } from 'stremio/routes/Settings/components';
 import { formatList, loadSettings, parseList, saveSettings, saveVideoScale, VIDEO_SCALE_LABELS, VIDEO_SCALES } from './settings';
 import type { VideoScale } from './settings';
 import { formatSpeed, readDefaultSpeed, sessionStore } from './speed';
+import { BEST_MAX_LIMIT, loadSettings as loadAlassSettings, saveBestSettings } from '../autosync/settings';
 import styles from './PersoSettings.less';
 
 type ListKey = 'audioBlacklist' | 'audioPreferred' | 'audioMarkers';
@@ -72,6 +73,27 @@ const PersoSettings = () => {
         },
     }), [videoScale, t]);
 
+    // Meilleur FR (src/custom/autosync): stored with the sync settings.
+    const [alass, setAlass] = useState(() => loadAlassSettings());
+    const bestAutoToggle = useMemo(() => ({
+        checked: alass.bestAuto,
+        onClick: () => {
+            saveBestSettings({ bestAuto: !alass.bestAuto });
+            setAlass(loadAlassSettings());
+        },
+    }), [alass.bestAuto]);
+    const bestMaxSelect = useMemo(() => ({
+        options: Array.from({ length: BEST_MAX_LIMIT }, (_, i) => ({ value: String(i + 1), label: String(i + 1) })),
+        value: String(alass.bestMax),
+        title: () => String(alass.bestMax),
+        onSelect: (value: string) => {
+            const count = Number(value);
+            if (!Number.isInteger(count) || count < 1 || count > BEST_MAX_LIMIT) return;
+            saveBestSettings({ bestMax: count });
+            setAlass(loadAlassSettings());
+        },
+    }), [alass.bestMax]);
+
     const audioAutoToggle = useMemo(() => ({
         checked: settings.audioAuto,
         onClick: () => update({ audioAuto: !settings.audioAuto }),
@@ -93,6 +115,21 @@ const PersoSettings = () => {
                 description={'Celle de mpv.conf (speed=), relevée à la première vidéo après le lancement de Stremio. Chaque vidéo démarre à cette vitesse ; un changement à la main ne passe pas à la suivante.'}
             >
                 {startSpeed !== null ? `${formatSpeed(startSpeed)}x` : 'Lue à la première vidéo'}
+            </Row>
+            <Row
+                rowId={'persoBestAuto'}
+                label={'Meilleur FR automatique'}
+                description={'Au chargement d\'une vidéo dont la piste de référence est indexée (Matroska avec durées) : teste les sous-titres FR des addons (OpenSubtitles d\'abord), sélectionne le meilleur déjà synchronisé. Jamais par-dessus un choix fait à la main.'}
+            >
+                <Toggle aria-label={'Meilleur FR automatique'} {...bestAutoToggle} />
+            </Row>
+            <Row
+                rowId={'persoBestMax'}
+                label={'Meilleur FR : candidats testés'}
+                description={'Nombre maximum de sous-titres FR téléchargés et testés par recherche (le service plafonne à 10).'}
+                control={'wide'}
+            >
+                <MultiselectMenu className={'multiselect'} portal={true} {...bestMaxSelect} />
             </Row>
             <Row
                 rowId={'persoAudioAuto'}

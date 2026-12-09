@@ -201,6 +201,78 @@ Le rapport de chaque synchro contient `read` : octets lus dans la vidéo par ffp
 (`probeBytes`) et par chaque extraction (`extractBytes`), d'après les statistiques
 de libavformat.
 
+## Meilleur FR
+
+Bouton « Meilleur FR » du menu sous-titres : le service choisit ET synchronise
+le meilleur sous-titre français proposé par les addons (`autosync/best.py`).
+
+**Déclenchement.** Au clic, ou tout seul au chargement d'une vidéo (réglage
+« Meilleur FR automatique », oui par défaut), une fois que la liste des FR des
+addons ne bouge plus depuis 4 s (20 s au plus). L'automatique ne tourne que si
+la piste de référence est indexée avec ses durées (temps tirés des Cues, aucune
+requête par candidat) : sinon le service répond « non lancé » tout de suite,
+sans rien télécharger. Pas d'automatique non plus après un choix fait à la
+main dans le menu ou un clic sur « Synchro auto ». Repli audio : au clic
+seulement.
+
+**Candidats.** Les sous-titres FR des addons, OpenSubtitles d'abord puis les
+autres addons dans l'ordre du menu, jamais nos pistes synchronisées ni un
+fichier glissé, jusqu'à N (réglable dans Paramètres > Lecteur > Autosync /
+perso, 5 par défaut ; le service plafonne à `best_max_candidates_cap`, 10).
+
+**Une seule lecture de la référence.** La sonde (ffprobe), le lecteur de plages
+et l'index Matroska sont partagés par tous les candidats. Avec les durées dans
+l'index, toute la référence vient de l'index : aucune requête vers Real-Debrid
+par candidat. Sans durées (lecture bloc par bloc) ou sans index (ffmpeg), les
+extraits lus pour le premier candidat sont les seuls que voient les suivants :
+aucune lecture de plus dans la vidéo. En repli audio, l'audio extrait pour le
+premier candidat est en cache disque et resservi aux suivants.
+
+**Classement, sur la qualité APRÈS correction** :
+1. part des répliques corrigées qui tombent à moins de 750 ms d'une réplique de
+   la référence (repli audio : d'un début de son, `silencedetect`) ;
+2. simplicité de la correction : décalage seul, puis décalage et framerate,
+   puis zones avec coupures ;
+3. couverture : part des répliques de la référence qui ont une réplique du
+   candidat à moins de 3 s (trous, fin trop tôt). Sous `best_recall_ok` (75 %),
+   ce qui manque est retiré du score ; moins d'un quart des répliques de la
+   référence : piste forcée, -30 points. En repli audio : nombre de répliques
+   face au candidat le plus fourni, et part du film atteinte ;
+4. à égalité : celui qui était déjà calé sans correction, puis l'ordre de
+   l'addon.
+
+Score = (1) moins les pénalités de (3). Les candidats à moins de `best_tie`
+(3 points) du meilleur score sont à égalité sur (1) et départagés par (2), puis
+(3) par pas de 5 %, puis (4). Un FR décalé de 4 s mais fait pour la même
+version bat donc un FR calé d'origine qui demande des coupures.
+
+**Arrêt anticipé** (piste texte) : un candidat qui tombe déjà sur la référence
+sans correction (au moins `best_early_match`, 80 %, et couverture correcte)
+gagne tout de suite ; les suivants ne sont pas téléchargés.
+
+**Livraison.** Le gagnant est ajouté et sélectionné déjà synchronisé : la
+version corrigée (« FR · meilleur FR (synchro auto) »), ou la piste d'origine
+de l'addon si elle était déjà calée. Délai manuel à 0. Un choix fait à la main
+pendant la recherche (ou depuis le chargement, pour l'automatique) n'est jamais
+écrasé : le gagnant est alors ajouté sans être sélectionné. Toast : « Meilleur
+FR : 3/5 testés · score 91 % · décalage +1,20 s · OpenSubtitles v3 ».
+
+**Téléchargements.** Un à la fois, `best_download_interval_s` (1 s) d'écart,
+`max_subtitle_bytes` (5 Mio) par fichier, `best_max_download_bytes` (20 Mio)
+par recherche, en cache par vidéo dans `data/subtitles/` (gardé
+`best_cache_days`, 14 jours) : relancer la recherche ne retélécharge rien.
+
+**Journal.** Chaque candidat (rang, addon, langue, score, correspondance,
+couverture, simplicité, déjà calé, erreur) et le choix vont dans
+`service.log`, par le service et par l'UI (`best-start`, `best-skipped`,
+`best-candidate`, `best-chosen`, `best-error`).
+
+Mesure du 9 décembre 2026, test 1 (98 Go, Real-Debrid), deux candidats servis en
+local : le FR d'une autre release (score 88 %, zones) seul en 8,8 s et 7
+requêtes (celles de l'index) ; avec en plus la piste de la même release, 2,5 s
+et aucune requête (index en cache) : la piste de la même release gagne, gardée
+telle quelle.
+
 ## Installation et lancement (Windows)
 
 Pour l'usage courant, installer le launcher (`launcher/README.md`) : il installe
@@ -246,7 +318,7 @@ Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` éga
 `127.0.0.1:<port>` ou `localhost:<port>`. Sinon : 403.
 
 - `GET /health` renvoie `{ok, version, apiVersion, missing, defaultMode, running}`.
-  `apiVersion` (2) change quand l'API change de façon incompatible : l'UI le
+  `apiVersion` (3) change quand l'API change de façon incompatible : l'UI le
   compare au sien et prévient par un toast en cas d'écart.
 - `POST /sync` avec
   ```json
@@ -270,6 +342,13 @@ Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` éga
   `{seq, reason: scene|seek|ahead|progress, summary, srtUrl, report}` (fichier
   supprimé à la fin du job).
 - `GET /result/<clé>.srt` renvoie le sous-titre corrigé.
+- `POST /best` avec `{video, candidates: [{url, label, origin, lang}], max,
+  trigger: "auto"|"click", audio?, position?}` : Meilleur FR (voir plus haut).
+  Renvoie un job ; à la fin, `result.report` donne `kind: "best"`, `skipped`
+  (automatique non lancé) ou `winner` (rang dans `candidates`), `keepOriginal`,
+  `tested`, `limit`, `candidates` (scores), `requests`, et `result.srtUrl` la
+  version corrigée (`null` si le gagnant est gardé tel quel). Un seul à la fois
+  par vidéo.
 - `POST /ui-log` avec `{"events": [{event, jobId?, at, details}]}` : événements
   de synchro de l'UI (voir `src/custom/autosync/uiLog.ts`), écrits dans le
   journal du service (logger `autosync.ui`) pour diagnostiquer un problème à
@@ -316,6 +395,11 @@ Réglages de lecture : `auto_full_max_bytes` (8 Go), `cut_search_max_bytes`
 Calage progressif : `progressive_window_s` (60), `progressive_spacing_s` (360),
 `first_max_shift_s` (600), `interim_horizon_s` (600),
 `interim_min_interval_s` (30).
+
+Meilleur FR : `best_max_candidates` (5, si l'UI n'en demande pas),
+`best_max_candidates_cap` (10), `best_early_match` (0,8), `best_recall_ok`
+(0,75), `best_tie` (0,03), `best_download_interval_s` (1),
+`best_max_download_bytes` (20 Mio), `best_cache_days` (14).
 
 ## Cache et logs
 
@@ -380,6 +464,17 @@ les temps lus dans l'index seul, identiques à ceux des blocs, et une synchro qu
 ne fait plus que les requêtes de l'index ; en lecture bloc par bloc, une seconde
 synchro servie par le cache des blocs (aucune requête), et le budget de requêtes
 par job (arrêt sans erreur, sans dépasser).
+
+```powershell
+.venv\Scripts\python tests\run_best_cases.py
+```
+
+Meilleur FR sur `test.mkv` servi en HTTP : le décalage seul bat le framerate
+et la coupure ; la piste exacte est gardée telle quelle et arrête la recherche
+(le candidat suivant n'est pas téléchargé) ; une piste forcée et une copie
+coupée à mi-film perdent ; automatique sur le MP4 (pas d'index) : non lancé,
+rien téléchargé ; clic sur le MP4 (ffmpeg) : aucune lecture de la vidéo pour le
+second candidat ; seconde recherche : tout vient du cache.
 
 Repli audio (Windows uniquement, voix System.Speech). Le premier crée
 `test_audio.mkv` sans sous-titres, avec deux pistes audio : 0 rus par défaut (voix

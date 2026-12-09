@@ -19,30 +19,46 @@ const ICONS: Record<AlassSyncProps['state'], string | null> = {
     error: 'reset',
 };
 
-const AlassSync = ({ state, label, title, modeLabel, modeTitle, onClick, onModeChange, compact }: Props) => {
+const AlassSync = ({ best, state, label, title, modeLabel, modeTitle, onClick, onModeChange, compact }: Props) => {
     const icon = ICONS[state];
     const syncing = state === 'syncing';
+    const bestIcon = ICONS[best.state];
+    const bestSyncing = best.state === 'syncing';
 
     return (
         <div className={classNames(styles['alass-sync'], { [styles['compact']]: compact })}>
-            <Button
-                className={classNames(styles['sync-button'], styles[state])}
-                title={title}
-                aria-busy={syncing}
-                onClick={onClick}
-            >
-                {syncing ? <div className={styles['spinner']} /> : null}
-                {icon ? <Icon className={styles['icon']} name={icon} /> : null}
-                <div className={styles['label']}>{label}</div>
-            </Button>
-            <Button
-                className={styles['mode-button']}
-                title={modeTitle}
-                disabled={syncing}
-                onClick={onModeChange}
-            >
-                {modeLabel}
-            </Button>
+            <div className={styles['row']}>
+                <Button
+                    className={classNames(styles['sync-button'], styles['best-button'], styles[best.state])}
+                    title={best.title}
+                    aria-busy={bestSyncing}
+                    onClick={best.onClick}
+                >
+                    {bestSyncing ? <div className={styles['spinner']} /> : null}
+                    {bestIcon ? <Icon className={styles['icon']} name={bestIcon === 'rotate' ? 'subtitles' : bestIcon} /> : null}
+                    <div className={styles['label']}>{best.label}</div>
+                </Button>
+            </div>
+            <div className={styles['row']}>
+                <Button
+                    className={classNames(styles['sync-button'], styles[state])}
+                    title={title}
+                    aria-busy={syncing}
+                    onClick={onClick}
+                >
+                    {syncing ? <div className={styles['spinner']} /> : null}
+                    {icon ? <Icon className={styles['icon']} name={icon} /> : null}
+                    <div className={styles['label']}>{label}</div>
+                </Button>
+                <Button
+                    className={styles['mode-button']}
+                    title={modeTitle}
+                    disabled={syncing}
+                    onClick={onModeChange}
+                >
+                    {modeLabel}
+                </Button>
+            </div>
         </div>
     );
 };

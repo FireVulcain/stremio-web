@@ -18,6 +18,7 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 - `CUSTOM.md`
 - `.github/workflows/autosync-release.yml` : rebase quotidien, build et release `latest`.
 - `tests/autosyncSession.test.js` : partiel puis final (voir `syncSession.ts`).
+- `tests/autosyncBest.test.js` : Meilleur FR, choix et ordre des candidats FR, déclenchement automatique (voir `bestFr.ts`).
 - `tests/autosyncUiLog.test.js` : journal des événements de l'UI (voir `uiLog.ts`).
 - `tests/autosyncPerso.test.js` : vitesse (pas, bornes, arrondi, format, raccourcis du menu, vitesse de départ), réglages perso et choix de la piste audio, dont une piste russe étiquetée « und » au titre en cyrillique (voir `src/custom/perso/`).
 - `autosync-service/` : service Python local (ffmpeg + alass). Voir son README.
@@ -29,13 +30,14 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
   (`uninstall.ps1`). Voir `launcher/README.md`.
 - `src/custom/autosync/` : UI et client web.
   - `useAlassSync.ts` : hook qui enveloppe les props du menu sous-titres et ajoute `alassSync`. Il envoie la position de lecture au service (au départ, à chaque saut, toutes les 15 s) et applique les résultats intermédiaires du calage progressif (« partiel N ») si le final n'est pas prêt après `interimDelayMs` (3 s), et masque dans le menu les entrées « synchro auto » remplacées par une plus récente (une par sous-titre d'origine). Il enveloppe aussi `onExtraSubtitlesTrackSelected` et `onSubtitlesTrackSelected` pour repérer les choix faits à la main dans le menu : seuls ceux-là empêchent la sélection du résultat.
+  - `bestFr.ts` : Meilleur FR sans React : quelles pistes des addons sont des candidats FR et dans quel ordre (OpenSubtitles d'abord, puis l'ordre du menu ; jamais nos pistes, un fichier glissé ou une piste intégrée), et quand la recherche automatique peut partir (liste stable depuis 4 s, 20 s au plus). Voir « Chantier Meilleur FR ».
   - `syncSession.ts` : la logique, sans React, de ce qui est ajouté, sélectionné et listé (le final remplace toujours le partiel, un partiel arrivé après la fin du job est ignoré). Testée par `tests/autosyncSession.test.js` (le test transpile le TypeScript avec le `typescript` du projet, sans config jest).
-  - `AlassSync.tsx`, `AlassSync.less` : bouton "Synchro auto (alass)" et sélecteur de mode.
-  - `client.ts` : appels au service (`/health` avec contrôle de `apiVersion`, `/sync`, `/jobs`, `/jobs/<id>/position`, `/ui-log`), lecture du sous-titre candidat.
-  - `uiLog.ts` : journal des événements de synchro de l'UI (clic, partiel reçu/appliqué/ignoré, final reçu/appliqué/non sélectionné, piste sélectionnée, choix manuel, saut pendant le calcul, erreur, annulation), avec l'id du job et l'heure, plus l'événement perso `audio-selected` (piste audio choisie). Envoyé par lots (500 ms ou 20 événements) à `POST /ui-log`, que le service écrit dans `service.log`. Jamais d'URL ni de texte de sous-titre : des types, des nombres et nos propres messages, URL masquées. Un échec d'envoi est ignoré.
+  - `AlassSync.tsx`, `AlassSync.less` : bouton « Meilleur FR » (plein, sur sa ligne), puis bouton "Synchro auto (alass)" et sélecteur de mode.
+  - `client.ts` : appels au service (`/health` avec contrôle de `apiVersion`, `/sync`, `/jobs`, `/jobs/<id>/position`, `/best`, `/ui-log`), lecture du sous-titre candidat.
+  - `uiLog.ts` : journal des événements de synchro de l'UI (clic, partiel reçu/appliqué/ignoré, final reçu/appliqué/non sélectionné, piste sélectionnée, choix manuel, saut pendant le calcul, erreur, annulation), avec l'id du job et l'heure, plus l'événement perso `audio-selected` (piste audio choisie) et ceux de Meilleur FR (`best-start`, `best-skipped`, `best-candidate`, `best-chosen`, `best-error`). Envoyé par lots (500 ms ou 20 événements) à `POST /ui-log`, que le service écrit dans `service.log`. Jamais d'URL ni de texte de sous-titre : des types, des nombres et nos propres messages, URL masquées. Un échec d'envoi est ignoré.
   - `srtTiming.ts` : compare les horodatages de chaque nouveau résultat à ceux du dernier appliqué (pas de rechargement s'ils sont identiques à 50 ms près).
   - `resolveVideo.ts` : recalcule l'URL réellement lue par le player (stremio-video ne l'expose pas).
-  - `settings.ts` : URL du service, mode et `interimDelayMs`, dans `localStorage` (clé `autosyncAlass`).
+  - `settings.ts` : URL du service, mode, `interimDelayMs`, `bestAuto` (Meilleur FR au chargement, oui) et `bestMax` (candidats testés, 5, 10 au plus), dans `localStorage` (clé `autosyncAlass`).
 - `src/custom/perso/` : réglages perso du lecteur (voir « Chantier perso »).
   - `usePersoVideo.ts` : enveloppe le résultat de `useVideo()`. `state.playbackSpeed` devient la dernière vitesse annoncée par mpv (événements `mpv-prop-change` de la coquille). À chaque chargement d'un fichier par mpv (`mpv-event-video-ready` avec `ready: false`, ou nouveau `path`), envoie la vitesse de départ et le zoom du flux (ou le zoom par défaut).
   - `speed.ts` : bornes (0,5 à 3) et pas (0,1), arrondi, formats « 1,5 » et « 1,25 »/« 1 », raccourcis du menu (1, 1,25, 1,5, 2), vitesse de départ (première vitesse annoncée par mpv dans la session de la coquille, gardée en `sessionStorage`, clé `autosyncPersoMpvSpeed`).
@@ -43,7 +45,7 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
   - `SpeedOsd.tsx`, `SpeedOsd.less` : indicateur « Vitesse 1,5x ».
   - `SpeedMenu.tsx`, `SpeedMenu.less` : menu vitesse, mêmes props que celui d'upstream. De haut en bas : la vitesse entre deux boutons − et + (±0,1, dans le style du `Stepper` du menu sous-titres), le curseur (0,5 à 3, pas de 0,1), une ligne 1x, 1,25x, 1,5x, 2x et « Défaut 1,4x » (vitesse de départ relevée, mise en avant quand elle est active, absente tant qu'elle n'est pas connue).
   - `settings.ts` : zoom par défaut (`contain`, `cover`, `fill` ; `cover` par défaut) et règles audio (choix automatique, langues exclues, langues préférées, marqueurs de doublage russe) dans `localStorage` (clé `autosyncPerso`).
-  - `PersoSettings.tsx`, `PersoSettings.less` : groupe « Autosync / perso » de Paramètres > Lecteur (zoom par défaut, vitesse de départ relevée, piste audio automatique et ses trois listes).
+  - `PersoSettings.tsx`, `PersoSettings.less` : groupe « Autosync / perso » de Paramètres > Lecteur (zoom par défaut, vitesse de départ relevée, Meilleur FR automatique et nombre de candidats, piste audio automatique et ses trois listes).
   - `audioSelect.ts` : choix de la piste audio, sans React (voir « Chantier perso 2 »).
   - `usePersoAudio.ts` : applique ce choix à chaque chargement, une fois, après celui de Stremio.
   - `persoLog.ts` : le journal de l'UI (`uiLog.ts`) pour les événements perso.
@@ -392,3 +394,49 @@ l'événement est ignoré, rien ne casse ; le service du dépôt l'a tout de sui
 Commits sur `autosync` (un par point). Test dans la coquille réussi le
 2026-12-08 (dev local), poussé, Action lancée à la main. Pour le journal, le
 service installé attend `launcher\update-service.ps1`.
+
+## Chantier Meilleur FR (décembre 2026)
+
+### Demandé
+
+Un bouton « Meilleur FR » qui choisit ET synchronise le meilleur sous-titre FR
+des addons en un clic, ou tout seul au chargement quand la référence est
+indexée avec ses durées. Tous les candidats sur la même référence lue une
+fois, classés sur la qualité après correction (correspondance, simplicité de
+la correction, couverture, puis déjà calé et ordre de l'addon), arrêt anticipé
+sur un candidat déjà calé. Le gagnant arrive sélectionné et déjà synchronisé ;
+un choix manuel n'est jamais écrasé ; « Synchro auto » reste pour un FR choisi
+à la main. Téléchargements limités et en cache, candidats et choix au journal.
+
+### Comment
+
+- Service : `POST /best` et `autosync/best.py` (détails, règles de score et
+  mesures dans `autosync-service/README.md`, section « Meilleur FR »). API 3.
+- UI : `bestFr.ts` (candidats, déclenchement), `useAlassSync.ts` (`runBest`,
+  effet du déclenchement automatique, livraison), `AlassSync.tsx` (bouton),
+  `PersoSettings.tsx` (réglages). Aucun nouveau point d'accroche dans les
+  fichiers d'upstream : le bouton passe par `props.alassSync`, déjà rendu par
+  `SubtitlesMenu.js`.
+- Choix manuel : tout choix dans le menu (ou un clic sur « Synchro auto »)
+  annule l'automatique pour la vidéo en cours ; pendant une recherche, il
+  empêche la sélection du gagnant (ajouté quand même, toast qui le dit). La
+  sélection faite par Stremio au chargement (langue préférée) ne passe pas par
+  le menu : elle n'est pas un choix manuel et peut être remplacée.
+- Gagnant déjà calé : la piste d'origine de l'addon est sélectionnée telle
+  quelle. Sinon : piste « FR · meilleur FR (synchro auto) », rattachée à
+  l'originale (resynchroniser repart de l'originale, une seule entrée par
+  originale dans le menu).
+
+### Limites connues
+
+- L'automatique attend que la liste des FR soit stable 4 s : un addon très
+  lent (plus de 20 s) n'est pas attendu.
+- Repli audio : correspondance mesurée sur les débuts de son, moins nette
+  qu'avec une piste texte ; au clic seulement.
+- Le service installé ne connaît `/best` qu'après `launcher\update-service.ps1`
+  (API 3 : l'UI le signale par un toast).
+
+### État
+
+2026-12-09 : tests (jest, service), build et service de dev ; test dans la
+coquille à faire.

@@ -12,7 +12,9 @@ export type UiEventName =
     'final-received' | 'final-applied' | 'final-not-selected' | 'track-selected' |
     'manual-pick' | 'seek' | 'error' | 'aborted' |
     // Perso (src/custom/perso/): audio track picked when a video loads.
-    'audio-selected';
+    'audio-selected' |
+    // Meilleur FR: search started or skipped, each candidate scored, the choice.
+    'best-start' | 'best-skipped' | 'best-candidate' | 'best-chosen' | 'best-error';
 
 export type UiDetails = Record<string, string | number | boolean | null | undefined>;
 

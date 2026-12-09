@@ -223,7 +223,8 @@ def _index_read(settings: Settings, request: SyncRequest, indexed, start_ms: int
     blocks = _BlockCache.open(request, entry)
     try:
         cues = []
-        for a, b in blocks.missing(start_ms, end_ms):
+        # Frozen (Meilleur FR, after the first candidate): only what was read.
+        for a, b in [] if request.index_state.get("frozen") else blocks.missing(start_ms, end_ms):
             cues = mkvindex.read_cues(reader, index, entry, a, b, settings.index_coalesce_bytes, on_read)
             blocks.add(a, b, cues)
         cues = blocks.get(start_ms, end_ms)
@@ -806,7 +807,9 @@ def _run_sync(settings: Settings, request: SyncRequest, workdir: Path, reference
     audio_full_skipped = None
     if request.mode == "auto":
         progress("Analyse de la vidéo", stage="scene")
-        probe = media.probe(settings, request.video.url, request.video.allow_file)
+        # Meilleur FR syncs several candidates on one video: one probe for all.
+        probe = request.index_state.get("probe") or media.probe(settings, request.video.url, request.video.allow_file)
+        request.index_state["probe"] = probe
         track = None
         if request.reference_kind != "audio":
             track = media.choose_reference_track(probe.subtitles, request.exclude_reference_languages)
@@ -938,20 +941,37 @@ def _progressive(settings: Settings, request: SyncRequest, candidate: list[subs.
     duration = probe.duration_ms or (max(c.end for c in candidate) + 600_000)
     reads = [0]
 
+    shared = request.index_state
+
+    def remember(start_ms: int, end_ms: int, cues: list[subs.Cue]) -> None:
+        # What was read, in player time: Meilleur FR scores every candidate on it.
+        shared.setdefault("covered", []).append((start_ms, end_ms))
+        known = shared.setdefault("refCues", {})
+        for cue in cues:
+            known[(cue.start, cue.end, cue.text)] = cue
+
     def fetch(start_ms: int, end_ms: int):
-        if indexed is not None and not request.index_state.get("disabled"):
+        if indexed is not None and not shared.get("disabled"):
             result = _index_read(settings, request, indexed, start_ms + probe.start_ms, end_ms + probe.start_ms)
             if result is not None:
-                return _to_player_time(result[0], probe.start_ms), result[1].bytes
-        if request.index_state.get("budget"):
+                cues = _to_player_time(result[0], probe.start_ms)
+                remember(start_ms, end_ms, cues)
+                return cues, result[1].bytes
+        if shared.get("budget"):
             # Request budget spent: the zones stand with what was read (issue "budget").
             engine.budget_exhausted = True
             return None
+        if shared.get("frozen"):
+            # Meilleur FR, after the first candidate: no new read of the video.
+            cues = [subs.Cue(c.start, c.end, c.text) for c in shared.get("refCues", {}).values()
+                    if start_ms <= c.start < end_ms]
+            return sorted(cues, key=lambda c: c.start), 0
         reads[0] += 1
         where = folder / f"read_{reads[0]}"
         where.mkdir()
         cues, stats = _extract_reference(settings, request, probe, track, [(start_ms, end_ms - start_ms)], where,
                                          _quiet, "")
+        remember(start_ms, end_ms, cues)
         return cues, sum(s.bytes for s in stats)
 
     plan = progressive.Plan(
@@ -1181,6 +1201,8 @@ def _clock(ms: int) -> str:
 
 def summary(report: dict) -> str:
     """One line in French for the toast."""
+    if report.get("kind") == "best":
+        return report["summary"]
     correction = report["correction"]
     if report["method"] == "subtitles":
         method = "sous-titres intégrés"

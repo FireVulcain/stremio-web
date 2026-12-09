@@ -7,8 +7,9 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { languages, useToast } from 'stremio/common';
-import { candidateFromTrack, checkHealth, fetchResult, sendPosition, sendUiEvents, SERVICE_API_VERSION, ServiceError, startSync, waitForJob } from './client';
-import type { Health, InterimResult, Job, JobResult, PlayerPosition } from './client';
+import { candidateFromTrack, checkHealth, fetchResult, sendPosition, sendUiEvents, SERVICE_API_VERSION, ServiceError, startBest, startSync, waitForJob } from './client';
+import type { BestJob, Health, InterimResult, Job, JobResult, PlayerPosition } from './client';
+import { AutoTrigger, frenchCandidates } from './bestFr';
 import { isDrop, SyncedTracks, SyncRun } from './syncSession';
 import { UiLog } from './uiLog';
 import type { UiRunLog } from './uiLog';
@@ -67,7 +68,16 @@ type Args<P extends MenuProps> = {
 
 export type AlassSyncState = 'offline' | 'idle' | 'syncing' | 'done' | 'error';
 
+// "Meilleur FR": picks and syncs the best French subtitle of the addons.
+export type BestFrProps = {
+    state: AlassSyncState,
+    label: string,
+    title: string,
+    onClick: () => void,
+};
+
 export type AlassSyncProps = {
+    best: BestFrProps,
     state: AlassSyncState,
     label: string,
     title: string,
@@ -97,6 +107,7 @@ type Toasts = {
 };
 
 const TITLE = 'Synchro auto (alass)';
+const BEST_TITLE = 'Meilleur FR';
 // The progress toast is replaced when its text changes, at most this often.
 const PROGRESS_REFRESH_MS = 10000;
 // The position goes to the service on a seek (a jump of more than SEEK_MS from
@@ -161,6 +172,14 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
     const [uiLog] = useState(() => new UiLog((events) => sendUiEvents(settings.serviceUrl, events)));
     const activeLog = useRef<UiRunLog | null>(null);
     const lastPick = useRef<PickKind | null>(null);
+    // Meilleur FR: its own run, state and abort; the automatic search once per
+    // video, never after a manual choice (menu pick or a sync click).
+    const [bestState, setBestState] = useState<AlassSyncState>('idle');
+    const [bestStep, setBestStep] = useState<string | null>(null);
+    const bestAbort = useRef<AbortController | null>(null);
+    const bestRun = useRef<SyncRun | null>(null);
+    const autoTrigger = useRef(new AutoTrigger());
+    const manualThisVideo = useRef(false);
     const menuPropsRef = useRef(menuProps);
     menuPropsRef.current = menuProps;
     const videoStateRef = useRef(video.state);
@@ -211,10 +230,18 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         pendingSelection.current = null;
         setState('idle');
         setStep(null);
+        bestAbort.current?.abort();
+        bestAbort.current = null;
+        bestRun.current = null;
+        autoTrigger.current = new AutoTrigger();
+        manualThisVideo.current = false;
+        setBestState('idle');
+        setBestStep(null);
     }, [videoStream]);
 
     useEffect(() => () => {
         abortRef.current?.abort();
+        bestAbort.current?.abort();
         uiLog.flush();
     }, [uiLog]);
 
@@ -282,6 +309,9 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         abortRef.current?.abort();
         const controller = new AbortController();
         abortRef.current = controller;
+        // The user picked this subtitle to sync: no automatic Meilleur FR over it.
+        manualThisVideo.current = true;
+        autoTrigger.current.cancel();
         const session = new SyncRun(source.id);
         activeRun.current = session;
         activeLog.current = log;
@@ -511,6 +541,189 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         }
     }, [mode, settings, stream, streamingServer.selected, toast, uiLog, video]);
 
+    const runBest = useCallback(async (trigger: 'auto' | 'click') => {
+        const props = menuPropsRef.current;
+        const log = uiLog.run();
+        const offered = frenchCandidates(props.extraSubtitlesTracks, TRACK_PREFIX, 100);
+        const candidates = offered.slice(0, settings.bestMax);
+        const toasts = toast as unknown as Toasts;
+        if (candidates.length === 0) {
+            log.log('best-skipped', { trigger, why: 'no-candidate' });
+            if (trigger === 'click') {
+                toasts.show({ type: 'info', title: BEST_TITLE, message: 'Aucun sous-titre FR proposé par les addons pour cette vidéo.', timeout: 6000 });
+            }
+            return;
+        }
+        if (trigger === 'auto' && manualThisVideo.current) {
+            log.log('best-skipped', { trigger, why: 'manual-choice' });
+            return;
+        }
+        const target = resolveVideo(stream, streamingServer.selected?.transportUrl, streamingServer.selected?.statistics);
+        if (!target) {
+            log.log('best-skipped', { trigger, why: 'unsupported-stream' });
+            if (trigger === 'click') toasts.show({ type: 'error', title: BEST_TITLE, message: 'Flux non pris en charge.', timeout: 5000 });
+            return;
+        }
+        const { time, paused } = videoStateRef.current;
+        const position = typeof time === 'number' && Number.isFinite(time) ? { ms: Math.max(0, Math.round(time)), playing: paused === false } : undefined;
+        const audio = selectedAudio(video.state.audioTracks, video.state.selectedAudioTrackId);
+        log.log('best-start', {
+            trigger,
+            offered: offered.length,
+            asked: candidates.length,
+            max: settings.bestMax,
+            openSubtitles: candidates.filter((candidate) => /opensubtitles/i.test(candidate.origin)).length,
+            positionMs: position?.ms,
+        });
+        bestAbort.current?.abort();
+        const controller = new AbortController();
+        bestAbort.current = controller;
+        const session = new SyncRun(null);
+        bestRun.current = session;
+        setBestState('syncing');
+        setBestStep('Meilleur FR : envoi au service');
+        try {
+            const started = await startBest(settings.serviceUrl, {
+                video: target,
+                candidates: candidates.map(({ url, label, origin, lang }) => ({ url, label, origin, lang })),
+                max: settings.bestMax,
+                trigger,
+                audio,
+                position,
+            }, controller.signal);
+            setServiceUp(true);
+            log.setJob(started.jobId);
+            const job = await waitForJob(settings.serviceUrl, started as unknown as Job, (current) => {
+                setBestStep(current.step);
+            }, controller.signal) as unknown as BestJob;
+            session.jobDone();
+            if (controller.signal.aborted) return;
+            if (!job.result) throw new ServiceError('Le service n\'a pas renvoyé de résultat.');
+            const { report } = job.result;
+            if (report.skipped) {
+                log.log('best-skipped', { trigger, why: report.skipped });
+                setBestState('idle');
+                setBestStep(null);
+                return;
+            }
+            for (const scored of report.candidates ?? []) {
+                log.log('best-candidate', {
+                    rank: scored.index,
+                    origin: scored.origin,
+                    lang: scored.lang,
+                    error: scored.error,
+                    score: scored.score,
+                    match: scored.match,
+                    coverage: scored.coverage,
+                    simplicity: scored.simplicity,
+                    already: scored.already,
+                    forced: scored.forced,
+                    offsetMs: scored.offsetMs,
+                    splits: scored.splits,
+                });
+            }
+            const winner = candidates[report.winner ?? -1];
+            if (!winner) throw new ServiceError('Résultat Meilleur FR incomplet.');
+            // A manual choice is never overridden: during the search (any trigger),
+            // or since the video loaded (automatic search).
+            const select = !session.overridden && !(trigger === 'auto' && manualThisVideo.current);
+            let selectedId: string;
+            if (report.keepOriginal || !job.result.srtUrl) {
+                selectedId = winner.track.id;
+                if (select) {
+                    props.onExtraSubtitlesTrackSelected(winner.track);
+                    props.onExtraSubtitlesDelayChanged(0);
+                }
+            } else {
+                const buffer = await fetchResult(job.result.srtUrl, controller.signal);
+                if (controller.signal.aborted) return;
+                const key = /\/result\/([0-9a-f]+)\.srt$/.exec(job.result.srtUrl)?.[1] ?? `${job.jobId}best`;
+                selectedId = `${TRACK_PREFIX}${key}`;
+                session.offer(selectedId, buffer, true);
+                synced.current.add(selectedId, winner.track);
+                video.addExtraSubtitlesTracks([{
+                    id: selectedId,
+                    url: null,
+                    buffer,
+                    filename: `${key}.srt`,
+                    lang: winner.track.lang,
+                    label: `${shortLanguage(winner.track.lang)} · meilleur FR (synchro auto)`,
+                    origin: ORIGIN,
+                }]);
+                setSyncedVersion((version) => version + 1);
+                if (select) pendingSelection.current = { id: selectedId, final: true, at: Date.now(), log };
+            }
+            log.log('best-chosen', {
+                trigger,
+                rank: winner ? report.winner : undefined,
+                origin: winner.origin,
+                keepOriginal: report.keepOriginal === true,
+                tested: report.tested,
+                limit: report.limit,
+                selected: select,
+                reference: report.reference,
+                requests: report.requests,
+                elapsedS: report.elapsedS,
+            });
+            const notSelected = select ? [] : ['Ajouté sans être sélectionné : tu as choisi un autre sous-titre.'];
+            toasts.show({
+                type: notSelected.length > 0 ? 'info' : 'success',
+                title: BEST_TITLE,
+                message: [report.summary, ...notSelected].join('\n'),
+                timeout: 8000,
+            });
+            setBestState('done');
+            setBestStep(null);
+        } catch (error) {
+            if (controller.signal.aborted) return;
+            const message = error instanceof ServiceError ? error.message : 'Erreur inattendue.';
+            log.log('best-error', { trigger, message, error: errorName(error) });
+            if (message.includes('injoignable')) setServiceUp(false);
+            setBestState('error');
+            setBestStep(null);
+            if (trigger === 'click') toast.show({ type: 'error', title: BEST_TITLE, message, timeout: 8000 });
+        } finally {
+            if (bestAbort.current === controller) bestAbort.current = null;
+        }
+    }, [settings, stream, streamingServer.selected, toast, uiLog, video]);
+
+    const onBestClick = useCallback(() => {
+        if (bestState === 'syncing') return;
+        autoTrigger.current.cancel();
+        checkHealth(settings.serviceUrl).then((health) => {
+            warnedIncompatible.current = false;
+            if (onHealth(health)) runBest('click');
+            else if (!health.up) toast.show({
+                type: 'error',
+                title: BEST_TITLE,
+                message: `Service injoignable sur ${settings.serviceUrl}. Lance-le puis réessaie.`,
+                timeout: 8000,
+            });
+        });
+    }, [bestState, onHealth, runBest, settings.serviceUrl, toast]);
+
+    // Automatic search when a video loads, once the addons' French list settles.
+    // The service runs it only when the reference has Matroska timings (no
+    // request per candidate); otherwise it answers "skipped" at once.
+    useEffect(() => {
+        if (!settings.bestAuto || !videoStream) return undefined;
+        const trigger = autoTrigger.current;
+        const urls = frenchCandidates(menuProps.extraSubtitlesTracks, TRACK_PREFIX, settings.bestMax).map((candidate) => candidate.url);
+        const delay = trigger.observe(urls, Date.now());
+        if (delay === null) return undefined;
+        const timer = setTimeout(() => {
+            if (autoTrigger.current !== trigger || !trigger.ready(Date.now())) return;
+            if (manualThisVideo.current) {
+                uiLog.run().log('best-skipped', { trigger: 'auto', why: 'manual-choice' });
+                return;
+            }
+            checkHealth(settings.serviceUrl).then((health) => {
+                if (autoTrigger.current === trigger && onHealth(health)) runBest('auto');
+            });
+        }, delay);
+        return () => clearTimeout(timer);
+    }, [menuProps.extraSubtitlesTracks, videoStream, settings, onHealth, runBest, uiLog]);
+
     const onClick = useCallback(() => {
         if (state === 'syncing') return;
         if (serviceUp === false || incompatible !== undefined) {
@@ -546,7 +759,19 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             :
             displayState === 'done' ? 'Resynchroniser (alass)' : 'Synchro auto (alass)';
 
+    const bestDisplay: AlassSyncState = (serviceUp === false || incompatible !== undefined) && bestState !== 'syncing' ? 'offline' : bestState;
+    const best = useMemo<BestFrProps>(() => ({
+        state: bestDisplay,
+        label: bestDisplay === 'syncing' ? bestStep ?? 'Meilleur FR en cours' : bestDisplay === 'done' ? 'Meilleur FR (relancer)' : 'Meilleur FR',
+        title: bestDisplay === 'offline' ?
+            'Service de synchro injoignable ou à mettre à jour'
+            :
+            `Choisit et synchronise le meilleur sous-titre FR des addons (jusqu'à ${settings.bestMax} testés)`,
+        onClick: onBestClick,
+    }), [bestDisplay, bestStep, onBestClick, settings.bestMax]);
+
     const alassSync = useMemo<AlassSyncProps>(() => ({
+        best,
         state: displayState,
         label,
         title: displayState === 'offline' ?
@@ -558,7 +783,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         modeTitle: MODE_TITLES[mode],
         onClick,
         onModeChange,
-    }), [displayState, incompatible, label, mode, onClick, onModeChange, settings.serviceUrl]);
+    }), [best, displayState, incompatible, label, mode, onClick, onModeChange, settings.serviceUrl]);
 
     // One synced entry per original track in the menu: the newest listed (and
     // the one shown, if the user picked an older one).
@@ -572,6 +797,14 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
     // Picks made in the menu are the user's: a choice other than the running
     // sync's own tracks keeps that sync from selecting its next result.
     const notePick = useCallback((id: string | null, embedded = false) => {
+        // Any pick in the menu is the user's choice: no automatic Meilleur FR
+        // over it, and a running Meilleur FR does not select its winner.
+        manualThisVideo.current = true;
+        autoTrigger.current.cancel();
+        bestRun.current?.picked(id);
+        if (bestRun.current?.overridden && pendingSelection.current && bestRun.current.owns(pendingSelection.current.id)) {
+            pendingSelection.current = null;
+        }
         const session = activeRun.current;
         if (!session) return;
         const kind: PickKind = embedded ? 'embedded' : id === null ? 'off' : session.owns(id) ? 'synced-own' :

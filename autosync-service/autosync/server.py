@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
@@ -34,7 +35,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
-from . import uilog
+from . import best, uilog
 from .config import API_VERSION, HOST, VERSION, Settings, load_settings
 from .logs import setup_logging
 from .pipeline import MODES, SyncError, SyncRequest, VideoSource, run_sync, summary
@@ -88,7 +89,7 @@ class Job:
         if self.report is not None:
             data["result"] = {
                 "summary": summary(self.report),
-                "srtUrl": f"{base_url}/result/{self.result_key}.srt",
+                "srtUrl": f"{base_url}/result/{self.result_key}.srt" if self.result_key else None,
                 "report": self.report,
             }
         return data
@@ -286,6 +287,66 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise BadRequest("JSON invalide.")
         return payload
 
+    # ---- Meilleur FR downloads ----------------------------------------------
+
+    subtitles_dir = settings.data_path / "subtitles"
+    download_lock = threading.Lock()
+    last_download = [0.0]
+
+    def prune_subtitles() -> None:
+        """Candidate downloads are kept per video for best_cache_days."""
+        if not subtitles_dir.is_dir():
+            return
+        limit = time.time() - settings.best_cache_days * 86400
+        for folder in subtitles_dir.iterdir():
+            try:
+                if folder.is_dir() and folder.stat().st_mtime < limit:
+                    shutil.rmtree(folder, ignore_errors=True)
+            except OSError:
+                pass
+
+    def candidate_downloader(video: VideoSource) -> "callable":
+        """download(url) for one search: cache per video, one download at a time,
+        best_download_interval_s apart, best_max_download_bytes in all."""
+        folder = subtitles_dir / hashlib.sha256(video.key.encode()).hexdigest()[:24]
+        spent = [0]
+
+        def download(url: str) -> bytes:
+            path = folder / f"{hashlib.sha256(url.encode()).hexdigest()[:32]}.sub"
+            if path.is_file():
+                os.utime(folder, None)
+                return path.read_bytes()
+            if spent[0] >= settings.best_max_download_bytes:
+                raise SyncError("Limite de téléchargement de sous-titres atteinte pour cette recherche.")
+            with download_lock:
+                wait = last_download[0] + settings.best_download_interval_s - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                try:
+                    data = download_subtitle(url)
+                finally:
+                    last_download[0] = time.monotonic()
+            spent[0] += len(data)
+            folder.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            return data
+
+        return download
+
+    def parse_candidates(value) -> list[best.Candidate]:
+        if not isinstance(value, list) or not value:
+            raise BadRequest("candidates manquant.")
+        candidates = []
+        for index, item in enumerate(value[:settings.best_max_candidates_cap]):
+            if not isinstance(item, dict):
+                raise BadRequest("candidat invalide.")
+            url = item.get("url")
+            if not isinstance(url, str) or len(url) > 4096 or _host_port(url) is None:
+                raise BadRequest("URL de sous-titre refusée : http(s) uniquement.")
+            text = {key: str(item.get(key) or "")[:200] for key in ("label", "origin", "lang")}
+            candidates.append(best.Candidate(index=index, url=url, **text))
+        return candidates
+
     # ---- jobs ---------------------------------------------------------------
 
     def prune_jobs() -> None:
@@ -443,6 +504,74 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         prune_jobs()
         log.info("job %s queued: mode %s, video %s", job.id[:8], mode, urlsplit(video.url).hostname)
         asyncio.get_running_loop().create_task(execute(job, sync_request, sub_url))
+        return job.to_dict(base_url)
+
+    async def execute_best(job: Job, video: VideoSource, candidates: list[best.Candidate],
+                           position: Position | None, audio: dict | None, trigger: str) -> None:
+        job_log = logging.getLogger(f"autosync.job.{job.id[:8]}")
+        try:
+            async with semaphore:
+                job.status = "running"
+                job_log.info("best: %s, %d candidate(s)", trigger, len(candidates))
+
+                def progress(step: str, stage: str | None = None, eta_s: float | None = None) -> None:
+                    job.step = step
+                    job_log.info("step: %s", step)
+
+                await asyncio.to_thread(prune_subtitles)
+                workdir = Path(tempfile.mkdtemp(prefix="autosync-best-"))
+                try:
+                    report, srt = await asyncio.to_thread(
+                        best.run_best, settings, video, candidates, workdir, references_dir,
+                        candidate_downloader(video), progress, position, audio, trigger)
+                except best.Skipped as skipped:
+                    report, srt = {"kind": "best", "trigger": trigger, "skipped": str(skipped),
+                                   "summary": f"Meilleur FR automatique non lancé ({skipped})"}, None
+                finally:
+                    shutil.rmtree(workdir, ignore_errors=True)
+                key = hashlib.sha256(f"{job.id}:best".encode()).hexdigest()[:32]
+                if srt is not None:
+                    (results_dir / f"{key}.srt").write_text(srt, encoding="utf-8", newline="\n")
+                job.result_key = key if srt is not None else ""
+                job.report = report
+                job.status, job.step = "done", "Terminé"
+                log.info("job %s done: %s", job.id[:8], report["summary"])
+        except (SyncError, BadRequest) as error:
+            job.status, job.error, job.step = "error", str(error), "Échec"
+            job_log.warning("failed: %s", error)
+        except Exception as error:  # noqa: BLE001
+            job.status, job.error, job.step = "error", f"Erreur interne : {error}", "Échec"
+            job_log.exception("crashed")
+        finally:
+            active_by_key.pop(job.lock_key, None)
+
+    @app.post("/best")
+    async def best_fr(request: Request):
+        """Meilleur FR: sync the French candidates of the addons, keep the best."""
+        payload = await read_json(request, 256 * 1024)
+        video = validate_video(payload.get("video") or {})
+        candidates = parse_candidates(payload.get("candidates"))
+        wanted = payload.get("max")
+        limit = settings.best_max_candidates
+        if isinstance(wanted, int) and not isinstance(wanted, bool) and wanted > 0:
+            limit = min(wanted, settings.best_max_candidates_cap)
+        trigger = "auto" if payload.get("trigger") == "auto" else "click"
+        position = parse_position(payload.get("position"))
+        lock_key = "best:" + video.key
+        if lock_key in active_by_key and active_by_key[lock_key] in jobs:
+            return jobs[active_by_key[lock_key]].to_dict(base_url)
+        waiting = sum(1 for j in jobs.values() if j.status in ("queued", "running"))
+        if waiting >= settings.max_queued_jobs:
+            raise BadRequest("Trop de synchronisations en cours, réessaie plus tard.", 429)
+        job = Job(id=uuid.uuid4().hex, result_key="", lock_key=lock_key,
+                  position=Position(*position) if position is not None else None)
+        jobs[job.id] = job
+        active_by_key[lock_key] = job.id
+        prune_jobs()
+        log.info("job %s queued: best FR (%s), %d candidate(s), video %s", job.id[:8], trigger,
+                 len(candidates[:limit]), urlsplit(video.url).hostname)
+        asyncio.get_running_loop().create_task(
+            execute_best(job, video, candidates[:limit], job.position, parse_audio(payload), trigger))
         return job.to_dict(base_url)
 
     @app.get("/jobs/{job_id}")

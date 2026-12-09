@@ -17,7 +17,7 @@ VERSION = "4"
 # Contract between the web UI and this service (routes, payloads, job fields).
 # Bumped on any incompatible change; the UI checks it in /health
 # (src/custom/autosync/client.ts, SERVICE_API_VERSION).
-API_VERSION = 2
+API_VERSION = 3
 
 # The service only ever listens on the loopback interface. This is not a setting.
 HOST = "127.0.0.1"
@@ -113,6 +113,17 @@ class Settings:
     max_concurrent_jobs: int = 2
     max_queued_jobs: int = 8
     max_subtitle_bytes: int = 5 * 1024 * 1024
+
+    # Meilleur FR (best.py): candidates tested per search (the UI may ask for
+    # fewer, never more than the cap), score thresholds, and the downloads.
+    best_max_candidates: int = 5
+    best_max_candidates_cap: int = 10
+    best_early_match: float = 0.8
+    best_recall_ok: float = 0.75
+    best_tie: float = 0.03
+    best_download_interval_s: float = 1.0
+    best_max_download_bytes: int = 20 * 1024 * 1024
+    best_cache_days: int = 14
 
     timeout_probe_s: int = 60
     timeout_window_s: int = 300

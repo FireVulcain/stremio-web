@@ -56,6 +56,54 @@ export type JobResult = {
     report: SyncReport,
 };
 
+// Meilleur FR (POST /best): one candidate as the service scored it.
+export type BestCandidateReport = {
+    index: number,
+    origin: string,
+    lang: string,
+    error?: string,
+    score?: number,
+    match?: number,
+    coverage?: number,
+    forced?: boolean,
+    simplicity?: number,
+    already?: boolean,
+    early?: boolean,
+    offsetMs?: number,
+    ratio?: number,
+    splits?: number,
+};
+
+export type BestReport = {
+    kind: 'best',
+    trigger: 'auto' | 'click',
+    summary: string,
+    // Automatic search not run on this video (no Matroska timings, audio fallback).
+    skipped?: string,
+    reference?: string,
+    tested?: number,
+    limit?: number,
+    winner?: number,
+    // The winner already fell on the reference: select the original track.
+    keepOriginal?: boolean,
+    candidates?: BestCandidateReport[],
+    requests?: number,
+    elapsedS?: number,
+};
+
+export type BestPayload = {
+    video: VideoTarget,
+    candidates: { url: string, label?: string, origin?: string, lang?: string }[],
+    max: number,
+    trigger: 'auto' | 'click',
+    audio?: SyncPayload['audio'],
+    position?: PlayerPosition,
+};
+
+export type BestJob = Omit<Job, 'result' | 'interim'> & {
+    result?: { summary: string, srtUrl: string | null, report: BestReport },
+};
+
 export type InterimResult = JobResult & {
     // Increases with each new result of the job.
     seq: number,
@@ -80,7 +128,7 @@ export class ServiceError extends Error {}
 
 // Contract with the service (routes, payloads, job fields): must match
 // API_VERSION in autosync-service/autosync/config.py.
-export const SERVICE_API_VERSION = 2;
+export const SERVICE_API_VERSION = 3;
 
 export type Health = {
     up: boolean,
@@ -133,6 +181,14 @@ export const checkHealth = async (base: string): Promise<Health> => {
     } catch {
         return { up: false, compatible: true };
     }
+};
+
+export const startBest = (base: string, payload: BestPayload, signal?: AbortSignal) => {
+    return request<BestJob>(base, '/best', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    }, signal);
 };
 
 export const startSync = (base: string, payload: SyncPayload, signal?: AbortSignal) => {
