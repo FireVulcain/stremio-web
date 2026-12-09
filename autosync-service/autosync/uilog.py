@@ -42,6 +42,11 @@ EVENTS = frozenset({
     "best-candidate",      # one candidate as scored: rank, origin, score, match, coverage, correction
     "best-chosen",         # the winner: rank, kept as is or corrected, selected or not
     "best-error",          # search failed
+    "sources-open",        # sources drawer opened: sources listed, addons still loading
+    "source-chosen",       # source picked: rank, addon, title (no URL), cached or not, resume position
+    "source-loaded",       # the new source plays: position asked and reached
+    "source-failed",       # the new source failed: error code
+    "source-subtitles",    # subtitle after the change: Meilleur FR relaunched, prompt shown, resync
 })
 
 JOB_ID = re.compile(r"^[0-9a-f]{8,32}$")

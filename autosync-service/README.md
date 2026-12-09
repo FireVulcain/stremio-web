@@ -265,7 +265,9 @@ par recherche, en cache par vidéo dans `data/subtitles/` (gardé
 **Journal.** Chaque candidat (rang, addon, langue, score, correspondance,
 couverture, simplicité, déjà calé, erreur) et le choix vont dans
 `service.log`, par le service et par l'UI (`best-start`, `best-skipped`,
-`best-candidate`, `best-chosen`, `best-error`).
+`best-candidate`, `best-chosen`, `best-error`), et ceux du tiroir des
+sources de l'UI (`sources-open`, `source-chosen`, `source-loaded`,
+`source-failed`, `source-subtitles`).
 
 Mesure du 9 décembre 2026, test 1 (98 Go, Real-Debrid), deux candidats servis en
 local : le FR d'une autre release (score 88 %, zones) seul en 8,8 s et 7
@@ -318,7 +320,7 @@ Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` éga
 `127.0.0.1:<port>` ou `localhost:<port>`. Sinon : 403.
 
 - `GET /health` renvoie `{ok, version, apiVersion, missing, defaultMode, running}`.
-  `apiVersion` (3) change quand l'API change de façon incompatible : l'UI le
+  `apiVersion` (4) change quand l'API change de façon incompatible : l'UI le
   compare au sien et prévient par un toast en cas d'écart.
 - `POST /sync` avec
   ```json
@@ -343,7 +345,9 @@ Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` éga
   supprimé à la fin du job).
 - `GET /result/<clé>.srt` renvoie le sous-titre corrigé.
 - `POST /best` avec `{video, candidates: [{url, label, origin, lang}], max,
-  trigger: "auto"|"click", audio?, position?}` : Meilleur FR (voir plus haut).
+  trigger: "auto"|"click"|"switch", audio?, position?}` : Meilleur FR (voir plus haut).
+  `switch` (après un changement de source dans le tiroir des sources) : comme
+  `click`, sauf en repli audio, où le service répond « non lancé » (`skipped`).
   Renvoie un job ; à la fin, `result.report` donne `kind: "best"`, `skipped`
   (automatique non lancé) ou `winner` (rang dans `candidates`), `keepOriginal`,
   `tested`, `limit`, `candidates` (scores), `requests`, et `result.srtUrl` la
@@ -474,7 +478,9 @@ et la coupure ; la piste exacte est gardée telle quelle et arrête la recherche
 (le candidat suivant n'est pas téléchargé) ; une piste forcée et une copie
 coupée à mi-film perdent ; automatique sur le MP4 (pas d'index) : non lancé,
 rien téléchargé ; clic sur le MP4 (ffmpeg) : aucune lecture de la vidéo pour le
-second candidat ; seconde recherche : tout vient du cache.
+second candidat ; après un changement de source (`switch`) : non lancé en
+repli audio (`test_audio.mkv`, rien téléchargé), lancé sur le MP4 ; seconde
+recherche : tout vient du cache.
 
 Repli audio (Windows uniquement, voix System.Speech). Le premier crée
 `test_audio.mkv` sans sous-titres, avec deux pistes audio : 0 rus par défaut (voix

@@ -210,6 +210,10 @@ def run_best(settings: Settings, video: VideoSource, candidates: list[Candidate]
         if trigger == "auto" and kind != "timings":
             reasons = {"blocks": "index sans durées", "ffmpeg": "piste non indexée", "audio": "repli audio"}
             raise Skipped(reasons[kind])
+        # After a change of source (UI "switch"): like a click, except the audio
+        # fallback, which only runs on an explicit click.
+        if trigger == "switch" and kind == "audio":
+            raise Skipped("repli audio")
         duration = probe.duration_ms
         reference: list[int] = []
         covered: list[tuple[int, int]] = []

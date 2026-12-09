@@ -9,7 +9,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { languages, useToast } from 'stremio/common';
 import { candidateFromTrack, checkHealth, fetchResult, sendPosition, sendUiEvents, SERVICE_API_VERSION, ServiceError, startBest, startSync, waitForJob } from './client';
 import type { BestJob, Health, InterimResult, Job, JobResult, PlayerPosition } from './client';
-import { AutoTrigger, frenchCandidates } from './bestFr';
+import { AutoTrigger, frenchCandidates, isFrench, MAX_WAIT_MS } from './bestFr';
+import { findEquivalent, switchStore } from '../sources/sourceSwitch';
+import type { SubtitleIntent } from '../sources/sourceSwitch';
 import { isDrop, SyncedTracks, SyncRun } from './syncSession';
 import { UiLog } from './uiLog';
 import type { UiRunLog } from './uiLog';
@@ -37,6 +39,12 @@ type AudioTrack = {
     id: string,
     lang?: string | null,
     label?: string | null,
+};
+
+// Embedded tracks of the subtitles menu (useSubtitles), read for a change of source.
+type EmbeddedProps = {
+    subtitlesTracks?: { id: string, lang?: string | null }[],
+    selectedSubtitlesTrackId?: string | null,
 };
 
 type MenuProps = {
@@ -76,8 +84,20 @@ export type BestFrProps = {
     onClick: () => void,
 };
 
+// After a change of source (sources drawer): a prompt with one action
+// (Meilleur FR in the audio fallback, Resynchroniser for another language).
+export type SwitchPrompt = {
+    message: string,
+    actionLabel: string | null,
+    onAction: () => void,
+    onDismiss: () => void,
+};
+
 export type AlassSyncProps = {
     best: BestFrProps,
+    // Subtitle shown now, for a change of source (src/custom/sources).
+    selectionIntent: () => SubtitleIntent,
+    prompt: SwitchPrompt | null,
     state: AlassSyncState,
     label: string,
     title: string,
@@ -180,6 +200,10 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
     const bestRun = useRef<SyncRun | null>(null);
     const autoTrigger = useRef(new AutoTrigger());
     const manualThisVideo = useRef(false);
+    // Change of source: what to do with the subtitle shown before it.
+    const switchIntent = useRef<SubtitleIntent | null>(null);
+    const switchTrigger = useRef(new AutoTrigger());
+    const [prompt, setPrompt] = useState<SwitchPrompt | null>(null);
     const menuPropsRef = useRef(menuProps);
     menuPropsRef.current = menuProps;
     const videoStateRef = useRef(video.state);
@@ -237,6 +261,20 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         manualThisVideo.current = false;
         setBestState('idle');
         setBestStep(null);
+        setPrompt(null);
+        switchTrigger.current = new AutoTrigger();
+        // A change of source made in the drawer: the subtitle of the old one.
+        const intent = videoStream ? switchStore.takeSubtitle(stream, Date.now()) : null;
+        switchIntent.current = intent;
+        if (intent !== null) {
+            // The choice made on the old source stands: no automatic Meilleur FR
+            // over another language or "none" picked by hand; French gets its own
+            // run below (like a click).
+            manualThisVideo.current = intent.kind === 'other' || intent.kind === 'fr' || intent.manual;
+            autoTrigger.current.cancel();
+        }
+        // stream: read with videoStream, which changes with it.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [videoStream]);
 
     useEffect(() => () => {
@@ -260,14 +298,14 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         }
     }, [menuProps.extraSubtitlesTracks]);
 
-    const run = useCallback(async () => {
+    const run = useCallback(async (override?: Track) => {
         const props = menuPropsRef.current;
         const log = uiLog.run();
         const playerPosition = (): PlayerPosition | undefined => {
             const { time, paused } = videoStateRef.current;
             return typeof time === 'number' && Number.isFinite(time) ? { ms: Math.max(0, Math.round(time)), playing: paused === false } : undefined;
         };
-        const selected = props.extraSubtitlesTracks.find((track) => track.id === props.selectedExtraSubtitlesTrackId);
+        const selected = override ?? props.extraSubtitlesTracks.find((track) => track.id === props.selectedExtraSubtitlesTrackId);
         const source = selected ? synced.current.sourceOf(selected.id) ?? selected : null;
         if (!source) {
             log.log('click', { mode, started: false, why: 'no-source', embedded: props.selectedExtraSubtitlesTrackId === null });
@@ -541,7 +579,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         }
     }, [mode, settings, stream, streamingServer.selected, toast, uiLog, video]);
 
-    const runBest = useCallback(async (trigger: 'auto' | 'click') => {
+    const runBest = useCallback(async (trigger: 'auto' | 'click' | 'switch') => {
         const props = menuPropsRef.current;
         const log = uiLog.run();
         const offered = frenchCandidates(props.extraSubtitlesTracks, TRACK_PREFIX, 100);
@@ -549,7 +587,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         const toasts = toast as unknown as Toasts;
         if (candidates.length === 0) {
             log.log('best-skipped', { trigger, why: 'no-candidate' });
-            if (trigger === 'click') {
+            if (trigger !== 'auto') {
                 toasts.show({ type: 'info', title: BEST_TITLE, message: 'Aucun sous-titre FR proposé par les addons pour cette vidéo.', timeout: 6000 });
             }
             return;
@@ -561,7 +599,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         const target = resolveVideo(stream, streamingServer.selected?.transportUrl, streamingServer.selected?.statistics);
         if (!target) {
             log.log('best-skipped', { trigger, why: 'unsupported-stream' });
-            if (trigger === 'click') toasts.show({ type: 'error', title: BEST_TITLE, message: 'Flux non pris en charge.', timeout: 5000 });
+            if (trigger !== 'auto') toasts.show({ type: 'error', title: BEST_TITLE, message: 'Flux non pris en charge.', timeout: 5000 });
             return;
         }
         const { time, paused } = videoStateRef.current;
@@ -604,6 +642,16 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
                 log.log('best-skipped', { trigger, why: report.skipped });
                 setBestState('idle');
                 setBestStep(null);
+                if (trigger === 'switch') {
+                    // Audio fallback on the new source: only on an explicit click.
+                    setPrompt({
+                        message: 'Nouvelle source sans piste de sous-titres de référence : Meilleur FR passerait par l\'audio, il ne se lance pas tout seul.',
+                        actionLabel: 'Meilleur FR',
+                        onAction: () => bestClickRef.current(),
+                        onDismiss: () => setPrompt(null),
+                    });
+                    log.log('source-subtitles', { action: 'prompt-best', why: report.skipped });
+                }
                 return;
             }
             for (const scored of report.candidates ?? []) {
@@ -681,7 +729,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             if (message.includes('injoignable')) setServiceUp(false);
             setBestState('error');
             setBestStep(null);
-            if (trigger === 'click') toast.show({ type: 'error', title: BEST_TITLE, message, timeout: 8000 });
+            if (trigger !== 'auto') toast.show({ type: 'error', title: BEST_TITLE, message, timeout: 8000 });
         } finally {
             if (bestAbort.current === controller) bestAbort.current = null;
         }
@@ -689,6 +737,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
 
     const onBestClick = useCallback(() => {
         if (bestState === 'syncing') return;
+        setPrompt(null);
         autoTrigger.current.cancel();
         checkHealth(settings.serviceUrl).then((health) => {
             warnedIncompatible.current = false;
@@ -701,6 +750,76 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             });
         });
     }, [bestState, onHealth, runBest, settings.serviceUrl, toast]);
+    const bestClickRef = useRef(onBestClick);
+    bestClickRef.current = onBestClick;
+
+    // After a change of source with a French subtitle shown: Meilleur FR again,
+    // like a click (indexed or not), once the addons' French list settles;
+    // the service skips the audio fallback ("switch"), answered by a prompt.
+    useEffect(() => {
+        const intent = switchIntent.current;
+        if (!videoStream || intent?.kind !== 'fr') return undefined;
+        const trigger = switchTrigger.current;
+        const urls = frenchCandidates(menuProps.extraSubtitlesTracks, TRACK_PREFIX, settings.bestMax).map((candidate) => candidate.url);
+        const delay = trigger.observe(urls, Date.now()) ?? (trigger.done ? null : MAX_WAIT_MS);
+        if (delay === null) return undefined;
+        const timer = setTimeout(() => {
+            if (switchTrigger.current !== trigger || trigger.done) return;
+            const ready = trigger.ready(Date.now());
+            if (!ready && urls.length > 0) return;
+            trigger.cancel();
+            switchIntent.current = null;
+            uiLog.run().log('source-subtitles', { action: 'best', from: intent.from, candidates: urls.length });
+            checkHealth(settings.serviceUrl).then((health) => {
+                if (switchTrigger.current === trigger && onHealth(health)) runBest('switch');
+            });
+        }, delay);
+        return () => clearTimeout(timer);
+    }, [menuProps.extraSubtitlesTracks, videoStream, settings, onHealth, runBest, uiLog]);
+
+    // After a change of source with another language shown: offer to sync its
+    // equivalent on the new source (same addon URL, else language and addon).
+    useEffect(() => {
+        const intent = switchIntent.current;
+        if (!videoStream || intent?.kind !== 'other') return undefined;
+        const log = uiLog.run();
+        if (intent.embedded) {
+            // Embedded tracks come with the new file: nothing to sync.
+            switchIntent.current = null;
+            log.log('source-subtitles', { action: 'none', lang: intent.lang, embedded: true });
+            return undefined;
+        }
+        const tracks = menuProps.extraSubtitlesTracks.filter((track) => !track.id.startsWith(TRACK_PREFIX));
+        const equivalent = findEquivalent(tracks, intent);
+        const offer = (track: Track | null) => {
+            switchIntent.current = null;
+            log.log('source-subtitles', { action: track ? 'prompt-resync' : 'no-equivalent', lang: intent.lang, origin: intent.origin });
+            setPrompt(track ? {
+                message: `Sous-titre ${shortLanguage(intent.lang)} (${intent.origin ?? 'addon'}) : il était calé sur l'ancienne source.`,
+                actionLabel: 'Resynchroniser',
+                onAction: () => {
+                    setPrompt(null);
+                    log.log('source-subtitles', { action: 'resync', lang: intent.lang });
+                    menuPropsRef.current.onExtraSubtitlesTrackSelected(track);
+                    syncRef.current(track);
+                },
+                onDismiss: () => setPrompt(null),
+            } : {
+                message: `Sous-titre ${shortLanguage(intent.lang)} introuvable dans la nouvelle source : choisis-le dans le menu des sous-titres puis Synchro auto.`,
+                actionLabel: null,
+                onAction: () => setPrompt(null),
+                onDismiss: () => setPrompt(null),
+            });
+        };
+        if (equivalent) {
+            offer(equivalent);
+            return undefined;
+        }
+        const timer = setTimeout(() => {
+            if (switchIntent.current === intent) offer(null);
+        }, MAX_WAIT_MS);
+        return () => clearTimeout(timer);
+    }, [menuProps.extraSubtitlesTracks, videoStream, uiLog]);
 
     // Automatic search when a video loads, once the addons' French list settles.
     // The service runs it only when the reference has Matroska timings (no
@@ -724,8 +843,10 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         return () => clearTimeout(timer);
     }, [menuProps.extraSubtitlesTracks, videoStream, settings, onHealth, runBest, uiLog]);
 
+    const syncRef = useRef<(track?: Track) => void>(() => undefined);
     const onClick = useCallback(() => {
         if (state === 'syncing') return;
+        setPrompt(null);
         if (serviceUp === false || incompatible !== undefined) {
             checkHealth(settings.serviceUrl).then((health) => {
                 warnedIncompatible.current = false;
@@ -741,6 +862,29 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         }
         run();
     }, [incompatible, onHealth, run, serviceUp, settings.serviceUrl, state, toast]);
+    // Resynchroniser (after a change of source): the sync of a given track.
+    syncRef.current = (track?: Track) => {
+        checkHealth(settings.serviceUrl).then((health) => {
+            warnedIncompatible.current = false;
+            if (onHealth(health)) run(track);
+        });
+    };
+
+    // Subtitle shown now: what a change of source carries to the new player.
+    const selectionIntent = useCallback((): SubtitleIntent => {
+        const props = menuPropsRef.current as P & EmbeddedProps;
+        const extra = props.extraSubtitlesTracks.find((track) => track.id === props.selectedExtraSubtitlesTrackId);
+        if (extra) {
+            const source = synced.current.sourceOf(extra.id) ?? extra;
+            if (isFrench(source.lang)) return { kind: 'fr', from: source === extra && !extra.id.startsWith(TRACK_PREFIX) ? 'addon' : 'synced' };
+            return { kind: 'other', lang: source.lang, embedded: false, url: source.fallbackUrl ?? source.url ?? null, origin: source.origin ?? null, label: source.label ?? null };
+        }
+        const embedded = props.subtitlesTracks?.find((track) => track.id === props.selectedSubtitlesTrackId);
+        if (embedded) {
+            return isFrench(embedded.lang) ? { kind: 'fr', from: 'embedded' } : { kind: 'other', lang: embedded.lang ?? '', embedded: true };
+        }
+        return { kind: 'none', manual: manualThisVideo.current };
+    }, []);
 
     const onModeChange = useCallback(() => {
         setMode((current) => {
@@ -772,6 +916,8 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
 
     const alassSync = useMemo<AlassSyncProps>(() => ({
         best,
+        selectionIntent,
+        prompt,
         state: displayState,
         label,
         title: displayState === 'offline' ?
@@ -783,7 +929,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         modeTitle: MODE_TITLES[mode],
         onClick,
         onModeChange,
-    }), [best, displayState, incompatible, label, mode, onClick, onModeChange, settings.serviceUrl]);
+    }), [best, selectionIntent, prompt, displayState, incompatible, label, mode, onClick, onModeChange, settings.serviceUrl]);
 
     // One synced entry per original track in the menu: the newest listed (and
     // the one shown, if the user picked an older one).

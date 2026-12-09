@@ -14,7 +14,10 @@ export type UiEventName =
     // Perso (src/custom/perso/): audio track picked when a video loads.
     'audio-selected' |
     // Meilleur FR: search started or skipped, each candidate scored, the choice.
-    'best-start' | 'best-skipped' | 'best-candidate' | 'best-chosen' | 'best-error';
+    'best-start' | 'best-skipped' | 'best-candidate' | 'best-chosen' | 'best-error' |
+    // Sources drawer (src/custom/sources): opened, source chosen (no URL), loaded or
+    // failed, and what is done for the subtitle after the change.
+    'sources-open' | 'source-chosen' | 'source-loaded' | 'source-failed' | 'source-subtitles';
 
 export type UiDetails = Record<string, string | number | boolean | null | undefined>;
 

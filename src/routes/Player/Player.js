@@ -40,6 +40,7 @@ const useVideo = require('./useVideo');
 const { default: useAudio } = require('./useAudio');
 const { default: useSubtitles } = require('./useSubtitles');
 const { useAlassSync } = require('stremio/custom/autosync'); // fork: alass sync, see CUSTOM.md
+const { useSources, SourcesLayer } = require('stremio/custom/sources'); // fork: sources drawer, see CUSTOM.md
 const { usePersoVideo, usePersoAudio, usePersoSpeedKeys, SpeedOsd } = require('stremio/custom/perso'); // fork: perso, see CUSTOM.md
 const styles = require('./styles');
 const Video = require('./Video');
@@ -156,11 +157,12 @@ const Player = () => {
             (nextVideoRemainingTime !== null && nextVideoRemainingTime > 0 &&
                 nextVideoRemainingTime <= settings.nextVideoNotificationDuration));
     const [sideDrawerOpen, , closeSideDrawer, toggleSideDrawer] = useBinaryState(false);
+    const [sourcesOpen, , closeSources, toggleSources] = useBinaryState(false); // fork: sources drawer, see CUSTOM.md
     const [buttonsMenuOpen, , closeButtonsMenu, toggleButtonsMenu] = useBinaryState(false);
 
     const menusOpen = React.useMemo(() => {
-        return optionsMenuOpen || subtitlesMenuOpen || liveSyncMenuOpen || audioMenuOpen || speedMenuOpen || statisticsMenuOpen || castDevicesMenuOpen || sideDrawerOpen || buttonsMenuOpen || nextVideoPopupOpen;
-    }, [optionsMenuOpen, subtitlesMenuOpen, liveSyncMenuOpen, audioMenuOpen, speedMenuOpen, statisticsMenuOpen, castDevicesMenuOpen, sideDrawerOpen, buttonsMenuOpen, nextVideoPopupOpen]);
+        return optionsMenuOpen || subtitlesMenuOpen || liveSyncMenuOpen || audioMenuOpen || speedMenuOpen || statisticsMenuOpen || castDevicesMenuOpen || sideDrawerOpen || sourcesOpen || buttonsMenuOpen || nextVideoPopupOpen; // fork: sourcesOpen, see CUSTOM.md
+    }, [optionsMenuOpen, subtitlesMenuOpen, liveSyncMenuOpen, audioMenuOpen, speedMenuOpen, statisticsMenuOpen, castDevicesMenuOpen, sideDrawerOpen, sourcesOpen, buttonsMenuOpen, nextVideoPopupOpen]);
 
     const closeMenus = React.useCallback(() => {
         closeOptionsMenu();
@@ -171,6 +173,7 @@ const Player = () => {
         closeStatisticsMenu();
         closeCastDevicesMenu();
         closeSideDrawer();
+        closeSources(); // fork: sources drawer, see CUSTOM.md
         closeButtonsMenu();
     }, []);
 
@@ -238,6 +241,7 @@ const Player = () => {
         openLiveSyncMenu,
     });
     const subtitlesMenuProps = useAlassSync({ player, video, streamingServer, menuProps: baseSubtitlesMenuProps }); // fork: alass sync, see CUSTOM.md
+    const sources = useSources({ open: sourcesOpen, close: closeSources, player, video, urlParams, alass: subtitlesMenuProps.alassSync, streamStateChanged }); // fork: sources drawer, see CUSTOM.md
 
     const playingOnExternalDevice = React.useRef(false);
     const skipIntroPopupDismissed = React.useRef(false);
@@ -303,6 +307,7 @@ const Player = () => {
 
     const onError = React.useCallback((error) => {
         console.error('Player', error);
+        sources.noteError(error); // fork: sources drawer, see CUSTOM.md
         if (error.critical) {
             setError(error);
         } else {
@@ -313,7 +318,7 @@ const Player = () => {
                 timeout: 3000
             });
         }
-    }, [t, toast]);
+    }, [t, toast, sources.noteError]);
 
     const onPlayRequested = React.useCallback(() => {
         setSeeking(false);
@@ -493,6 +498,9 @@ const Player = () => {
         if (!event.nativeEvent.castDevicesMenuClosePrevented) {
             closeCastDevicesMenu();
         }
+        if (!event.nativeEvent.sourcesClosePrevented) { // fork: sources drawer, see CUSTOM.md
+            closeSources();
+        }
 
         closeSideDrawer();
     }, [subtitlesSheet]);
@@ -617,13 +625,13 @@ const Player = () => {
                     subtitles: streamSubtitles
                 },
                 autoplay: true,
-                time: !isEpg && player.libraryItem !== null &&
+                time: sources.resumeTime(!isEpg && player.libraryItem !== null && // fork: sources drawer, position of the old source, see CUSTOM.md
                     player.selected.streamRequest !== null &&
                     player.selected.streamRequest.path !== null &&
                     player.libraryItem.state.video_id === player.selected.streamRequest.path.id ?
                     player.libraryItem.state.timeOffset
                     :
-                    0,
+                    0),
                 forceTranscoding: forceTranscoding || casting,
                 maxAudioChannels: settings.surroundSound ? 32 : 2,
                 audioPassthrough: platform.shell.capabilities.audioPassthrough ? settings.audioPassthrough : undefined,
@@ -1194,6 +1202,7 @@ const Player = () => {
                 onVideoScaleChanged={onVideoScaleChanged}
                 onToggleStatisticsMenu={toggleStatisticsMenu}
                 onToggleSideDrawer={toggleSideDrawer}
+                onToggleSources={isEpg ? undefined : toggleSources} // fork: sources drawer, see CUSTOM.md
                 buttonsMenuOpen={buttonsMenuOpen}
                 onToggleButtonsMenu={toggleButtonsMenu}
                 onMouseDown={onBarMouseDown}
@@ -1253,6 +1262,11 @@ const Player = () => {
                     selected={player.selected?.streamRequest?.path?.id}
                 />
             </Transition>
+            <SourcesLayer /* fork: sources drawer, see CUSTOM.md */
+                {...sources.layer}
+                drawerClassName={classnames(styles['layer'], styles['side-drawer-layer'])}
+                promptClassName={classnames(styles['layer'], styles['menu-layer'])}
+            />
             <Transition when={subtitlesMenuOpen && !subtitlesSheet} name={subtitlesPanel ? 'slide-left' : 'fade'}>
                 <SubtitlesMenu
                     className={classnames(styles['layer'], subtitlesPanel ? styles['side-drawer-layer'] : styles['menu-layer'])}

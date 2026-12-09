@@ -59,7 +59,7 @@ def main() -> int:
         root = Path(tmp)
         served = root / "media"
         served.mkdir()
-        for name in ("test.mkv", "test.mp4", "offset.srt", "framerate.srt", "cut.srt", "fps24.srt",
+        for name in ("test.mkv", "test.mp4", "test_audio.mkv", "offset.srt", "framerate.srt", "cut.srt", "fps24.srt",
                      "track_eng.srt", "track_eng_forced.srt"):
             shutil.copy(MEDIA / name, served / name)
         half = subs.load_srt(MEDIA / "offset.srt")
@@ -151,6 +151,19 @@ def main() -> int:
             check("ffmpeg path", False, str(error))
         finally:
             pipeline._extract_reference = original
+
+        # 6b. After a change of source ("switch"): runs like a click without an
+        # index (the MP4 above), but not in the audio fallback.
+        downloads.clear()
+        try:
+            search("test_audio.mkv", ["offset.srt", "fps24.srt"], trigger="switch")
+            check("switch in audio fallback skipped", False, "not skipped")
+        except best.Skipped as skipped:
+            check("switch in audio fallback skipped, nothing downloaded", "audio" in str(skipped) and not downloads,
+                  f"{skipped}, downloaded {downloads}")
+        report, _ = search("test.mp4", ["framerate.srt", "offset.srt"], trigger="switch")
+        check("switch without index runs like a click", report.get("trigger") == "switch" and report["tested"] >= 1,
+              show(report))
 
         # 6. Same search again: candidates from the cache.
         downloads.clear()

@@ -46,6 +46,7 @@ const ControlBar = React.forwardRef(({
     onToggleAudioMenu,
     onToggleSpeedMenu,
     onToggleSideDrawer,
+    onToggleSources, // fork: sources drawer, see CUSTOM.md
     onToggleOptionsMenu,
     shellCastSupported,
     onToggleCastDevicesMenu,
@@ -73,6 +74,9 @@ const ControlBar = React.forwardRef(({
     }, []);
     const onSpeedButtonMouseDown = React.useCallback((event) => {
         event.nativeEvent.speedMenuClosePrevented = true;
+    }, []);
+    const onSourcesButtonMouseDown = React.useCallback((event) => { // fork: sources drawer, see CUSTOM.md
+        event.nativeEvent.sourcesClosePrevented = true;
     }, []);
     const onVideosButtonMouseDown = React.useCallback((event) => {
         event.nativeEvent.videosMenuClosePrevented = true;
@@ -229,6 +233,14 @@ const ControlBar = React.forwardRef(({
                             :
                             null
                     }
+                    {
+                        typeof onToggleSources === 'function' ? // fork: sources drawer, see CUSTOM.md
+                            <Button className={styles['control-bar-button']} title={'Sources'} tabIndex={-1} onMouseDown={onSourcesButtonMouseDown} onClick={onToggleSources}>
+                                <Icon className={styles['icon']} name={'channels-outline'} />
+                            </Button>
+                            :
+                            null
+                    }
                     <Button className={classnames(styles['control-bar-button'], { 'disabled': videoScale === null })} title={videoScaleLabel} tabIndex={-1} onClick={onVideoScaleChanged}>
                         <Icon className={styles['icon']} name={VIDEO_SCALE_ICONS[videoScale || 'contain']} />
                     </Button>
@@ -282,6 +294,7 @@ ControlBar.propTypes = {
     onToggleAudioMenu: PropTypes.func,
     onToggleSpeedMenu: PropTypes.func,
     onToggleSideDrawer: PropTypes.func,
+    onToggleSources: PropTypes.func, // fork: sources drawer, see CUSTOM.md
     onToggleOptionsMenu: PropTypes.func,
     shellCastSupported: PropTypes.bool,
     onToggleCastDevicesMenu: PropTypes.func,

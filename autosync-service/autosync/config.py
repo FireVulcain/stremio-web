@@ -17,7 +17,7 @@ VERSION = "4"
 # Contract between the web UI and this service (routes, payloads, job fields).
 # Bumped on any incompatible change; the UI checks it in /health
 # (src/custom/autosync/client.ts, SERVICE_API_VERSION).
-API_VERSION = 3
+API_VERSION = 4
 
 # The service only ever listens on the loopback interface. This is not a setting.
 HOST = "127.0.0.1"

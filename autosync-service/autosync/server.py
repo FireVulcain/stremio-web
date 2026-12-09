@@ -556,7 +556,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         limit = settings.best_max_candidates
         if isinstance(wanted, int) and not isinstance(wanted, bool) and wanted > 0:
             limit = min(wanted, settings.best_max_candidates_cap)
-        trigger = "auto" if payload.get("trigger") == "auto" else "click"
+        trigger = payload.get("trigger") if payload.get("trigger") in ("auto", "switch") else "click"
         position = parse_position(payload.get("position"))
         lock_key = "best:" + video.key
         if lock_key in active_by_key and active_by_key[lock_key] in jobs:

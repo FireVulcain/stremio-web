@@ -76,7 +76,7 @@ export type BestCandidateReport = {
 
 export type BestReport = {
     kind: 'best',
-    trigger: 'auto' | 'click',
+    trigger: 'auto' | 'click' | 'switch',
     summary: string,
     // Automatic search not run on this video (no Matroska timings, audio fallback).
     skipped?: string,
@@ -95,7 +95,7 @@ export type BestPayload = {
     video: VideoTarget,
     candidates: { url: string, label?: string, origin?: string, lang?: string }[],
     max: number,
-    trigger: 'auto' | 'click',
+    trigger: 'auto' | 'click' | 'switch',
     audio?: SyncPayload['audio'],
     position?: PlayerPosition,
 };
@@ -128,7 +128,7 @@ export class ServiceError extends Error {}
 
 // Contract with the service (routes, payloads, job fields): must match
 // API_VERSION in autosync-service/autosync/config.py.
-export const SERVICE_API_VERSION = 3;
+export const SERVICE_API_VERSION = 4;
 
 export type Health = {
     up: boolean,

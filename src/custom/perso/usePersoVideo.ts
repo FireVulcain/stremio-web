@@ -10,6 +10,8 @@
 //   like mpv itself: a speed changed by hand is not carried to the next video.
 // - Every file mpv loads gets the stream's zoom, or the "Autosync / perso"
 //   default ("cover", mpv's panscan=1.0).
+// - A change of source in the sources drawer is the same video: the speed and
+//   zoom in use then are carried over to the new source instead.
 //
 // Why on the shell's own load events: ShellVideo sends speed 1 (or its stale
 // copy) and panscan 0 on each load, and the Player's effects run too early to
@@ -26,6 +28,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePlatform } from 'stremio/common';
 import { captureDefaultSpeed, isValidSpeed, readDefaultSpeed, sameSpeed, sessionStore } from './speed';
 import { defaultVideoScale } from './settings';
+import { switchStore } from '../sources/sourceSwitch';
 
 type VideoLike = {
     state: {
@@ -60,9 +63,12 @@ const usePersoVideo = <V extends VideoLike>(video: V, streamVideoScale?: string 
         const onFileLoad = () => {
             const { video, streamVideoScale } = latest.current;
             if (!isShellVideo(video.state.manifest)) return;
-            const speed = readDefaultSpeed(sessionStore());
+            // During a change of source, every load (the old file stops, the new
+            // one starts) gets the speed and zoom of the old source.
+            const carried = switchStore.active(Date.now());
+            const speed = carried !== null && isValidSpeed(carried.speed) ? carried.speed : readDefaultSpeed(sessionStore());
             if (speed !== null) video.setPlaybackSpeed(speed);
-            video.setVideoScale(streamVideoScale ?? defaultVideoScale());
+            video.setVideoScale(streamVideoScale ?? carried?.videoScale ?? defaultVideoScale());
         };
 
         const onPropChange = (change: ShellEvent) => {

@@ -19,6 +19,7 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 - `.github/workflows/autosync-release.yml` : rebase quotidien, build et release `latest`.
 - `tests/autosyncSession.test.js` : partiel puis final (voir `syncSession.ts`).
 - `tests/autosyncBest.test.js` : Meilleur FR, choix et ordre des candidats FR, déclenchement automatique (voir `bestFr.ts`).
+- `tests/autosyncSources.test.js` : tiroir des sources, repérage des sources, marqueurs Real-Debrid, titre sans URL, changement de source en cours, sous-titre équivalent (voir `sourceSwitch.ts`).
 - `tests/autosyncUiLog.test.js` : journal des événements de l'UI (voir `uiLog.ts`).
 - `tests/autosyncPerso.test.js` : vitesse (pas, bornes, arrondi, format, raccourcis du menu, vitesse de départ), réglages perso et choix de la piste audio, dont une piste russe étiquetée « und » au titre en cyrillique (voir `src/custom/perso/`).
 - `autosync-service/` : service Python local (ffmpeg + alass). Voir son README.
@@ -34,10 +35,14 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
   - `syncSession.ts` : la logique, sans React, de ce qui est ajouté, sélectionné et listé (le final remplace toujours le partiel, un partiel arrivé après la fin du job est ignoré). Testée par `tests/autosyncSession.test.js` (le test transpile le TypeScript avec le `typescript` du projet, sans config jest).
   - `AlassSync.tsx`, `AlassSync.less` : bouton « Meilleur FR » (plein, sur sa ligne), puis bouton "Synchro auto (alass)" et sélecteur de mode.
   - `client.ts` : appels au service (`/health` avec contrôle de `apiVersion`, `/sync`, `/jobs`, `/jobs/<id>/position`, `/best`, `/ui-log`), lecture du sous-titre candidat.
-  - `uiLog.ts` : journal des événements de synchro de l'UI (clic, partiel reçu/appliqué/ignoré, final reçu/appliqué/non sélectionné, piste sélectionnée, choix manuel, saut pendant le calcul, erreur, annulation), avec l'id du job et l'heure, plus l'événement perso `audio-selected` (piste audio choisie) et ceux de Meilleur FR (`best-start`, `best-skipped`, `best-candidate`, `best-chosen`, `best-error`). Envoyé par lots (500 ms ou 20 événements) à `POST /ui-log`, que le service écrit dans `service.log`. Jamais d'URL ni de texte de sous-titre : des types, des nombres et nos propres messages, URL masquées. Un échec d'envoi est ignoré.
+  - `uiLog.ts` : journal des événements de synchro de l'UI (clic, partiel reçu/appliqué/ignoré, final reçu/appliqué/non sélectionné, piste sélectionnée, choix manuel, saut pendant le calcul, erreur, annulation), avec l'id du job et l'heure, plus l'événement perso `audio-selected` (piste audio choisie), ceux de Meilleur FR (`best-start`, `best-skipped`, `best-candidate`, `best-chosen`, `best-error`) et ceux du tiroir des sources (`sources-open`, `source-chosen`, `source-loaded`, `source-failed`, `source-subtitles`). Envoyé par lots (500 ms ou 20 événements) à `POST /ui-log`, que le service écrit dans `service.log`. Jamais d'URL ni de texte de sous-titre : des types, des nombres et nos propres messages, URL masquées. Un échec d'envoi est ignoré.
   - `srtTiming.ts` : compare les horodatages de chaque nouveau résultat à ceux du dernier appliqué (pas de rechargement s'ils sont identiques à 50 ms près).
   - `resolveVideo.ts` : recalcule l'URL réellement lue par le player (stremio-video ne l'expose pas).
   - `settings.ts` : URL du service, mode, `interimDelayMs`, `bestAuto` (Meilleur FR au chargement, oui) et `bestMax` (candidats testés, 5, 10 au plus), dans `localStorage` (clé `autosyncAlass`).
+- `src/custom/sources/` : tiroir des sources du lecteur (voir « Chantier tiroir des sources »).
+  - `sourceSwitch.ts` : sans React : quelle source est laquelle (URL, sinon torrent et fichier), cache Real-Debrid d'après les marqueurs des addons (`[RD+]`, `[RD download]`, `⚡`, `⏳`...), titre d'une ligne sans URL pour le journal, et le changement de source en cours (`switchStore` : position, vitesse, zoom, sous-titre), gardé hors de React parce que le lecteur se recharge au changement de route.
+  - `useSources.ts` : liste des sources (modèle MetaDetails du core, comme la page de l'épisode, relu tel quel s'il est déjà chargé pour cette vidéo, jamais déchargé ici), sélection, position de reprise, fin du changement, échec.
+  - `SourcesLayer.tsx`, `SourcesLayer.less` : le tiroir (style du tiroir des épisodes), la confirmation des sources pas en cache, et l'invite affichée après un changement (bouton « Meilleur FR » ou « Resynchroniser »).
 - `src/custom/perso/` : réglages perso du lecteur (voir « Chantier perso »).
   - `usePersoVideo.ts` : enveloppe le résultat de `useVideo()`. `state.playbackSpeed` devient la dernière vitesse annoncée par mpv (événements `mpv-prop-change` de la coquille). À chaque chargement d'un fichier par mpv (`mpv-event-video-ready` avec `ready: false`, ou nouveau `path`), envoie la vitesse de départ et le zoom du flux (ou le zoom par défaut).
   - `speed.ts` : bornes (0,5 à 3) et pas (0,1), arrondi, formats « 1,5 » et « 1,25 »/« 1 », raccourcis du menu (1, 1,25, 1,5, 2), vitesse de départ (première vitesse annoncée par mpv dans la session de la coquille, gardée en `sessionStorage`, clé `autosyncPersoMpvSpeed`).
@@ -89,6 +94,35 @@ Les deux `{...subtitlesMenuProps}` existants (panneau et bottom sheet) ne change
 
 L'effet d'upstream qui applique `videoScale` reste : il part trop tôt dans la
 coquille (voir plus bas), `usePersoVideo` repasse derrière.
+
+### `src/routes/Player/Player.js` : tiroir des sources (9 lignes)
+
+Commentaire `fork: sources drawer, see CUSTOM.md`.
+
+1. Import, après celui de l'alass :
+   `const { useSources, SourcesLayer } = require('stremio/custom/sources');`
+2. Après `useBinaryState` du tiroir des épisodes :
+   `const [sourcesOpen, , closeSources, toggleSources] = useBinaryState(false);`
+3. `menusOpen` : `|| sourcesOpen` dans l'expression et `sourcesOpen` dans les dépendances.
+4. `closeMenus` : `closeSources();`.
+5. Juste après `useAlassSync(...)` :
+   `const sources = useSources({ open: sourcesOpen, close: closeSources, player, video, urlParams, alass: subtitlesMenuProps.alassSync, streamStateChanged });`
+6. `onError` : `sources.noteError(error);` en première ligne après le `console.error`
+   (et `sources.noteError` dans ses dépendances).
+7. `onContainerMouseDown` : `if (!event.nativeEvent.sourcesClosePrevented) { closeSources(); }`.
+8. `video.load(...)` : `time: sources.resumeTime(<l'expression d'upstream>)` (la
+   position de l'ancienne source pendant un changement, sinon celle d'upstream).
+9. `<ControlBar ... onToggleSources={isEpg ? undefined : toggleSources} />`, et juste
+   avant la `Transition` du menu sous-titres :
+   `<SourcesLayer {...sources.layer} drawerClassName={...side-drawer-layer} promptClassName={...menu-layer} />`
+
+### `src/routes/Player/ControlBar/ControlBar.js` : tiroir des sources (4 changements)
+
+1. Prop `onToggleSources` dans la déstructuration.
+2. `onSourcesButtonMouseDown` (pose `sourcesClosePrevented`).
+3. Bouton « Sources » (icône `channels-outline`) juste avant le bouton du zoom,
+   seulement si `onToggleSources` est donné.
+4. `propTypes` : `onToggleSources: PropTypes.func,`
 
 ### `src/routes/Settings/Player/Player.tsx` (2 lignes)
 
@@ -435,6 +469,79 @@ un choix manuel n'est jamais écrasé ; « Synchro auto » reste pour un FR choi
   qu'avec une piste texte ; au clic seulement.
 - Le service installé ne connaît `/best` qu'après `launcher\update-service.ps1`
   (API 3 : l'UI le signale par un toast).
+
+### État
+
+2026-12-09 : tests (jest, service), build et service de dev ; test dans la
+coquille à faire.
+
+## Chantier tiroir des sources (décembre 2026)
+
+### Demandé
+
+Un bouton de la barre du lecteur ouvre un tiroir avec les sources du film ou
+de l'épisode, comme sur la page de l'épisode (même ordre, mêmes libellés), la
+source en cours mise en évidence, les sources pas en cache sur Real-Debrid
+signalées et confirmées avant d'être choisies. Changement manuel uniquement, à
+la même position, vitesse et zoom gardés, sélection audio automatique
+appliquée, même élément de bibliothèque. Échec : toast, pas de bascule
+automatique. Sous-titres : Meilleur FR relancé si un FR était affiché (sauf en
+repli audio : invite avec un bouton), invite « Resynchroniser » pour une autre
+langue. Journal UI.
+
+### Comment
+
+- **Liste.** Modèle `meta_details` du core avec les arguments de la page de
+  l'épisode (`useDetails`), groupé par `useStreamsByAddon` (même ordre, mêmes
+  noms d'addons). Si la page de l'épisode sous le lecteur l'a déjà chargé pour
+  cette vidéo, il est relu tel quel : aucune requête. Sinon il est chargé une
+  fois, à la première ouverture du tiroir (les addons sont interrogés comme sur
+  la page de l'épisode). Aucune requête vers Real-Debrid : l'état du cache vient
+  des marqueurs écrits par l'addon. Le modèle n'est jamais déchargé par le
+  tiroir (la page de l'épisode peut encore s'en servir).
+- **Pas en cache.** `[RD download]`, `[RD⬇️]`, `⏳ RD` : badge « Pas en cache
+  RD », et un premier clic affiche l'avertissement (ajout du torrent au compte
+  Real-Debrid, téléchargement chez eux) avec « Ajouter et lire » / « Annuler ».
+  Une source sans marqueur connu n'est pas signalée.
+- **Changement.** Par le lien lecteur de la source (le même que sur la page de
+  l'épisode), en remplaçant l'entrée de l'historique : même type, id et vidéo,
+  donc même élément de bibliothèque et même « Continuer à regarder ».
+  `switchStore` garde la position (passée à `video.load`), la vitesse et le zoom
+  (appliqués par `usePersoVideo` à chaque chargement de mpv pendant le
+  changement ; le zoom est ensuite écrit dans l'état de la nouvelle source pour
+  que V continue de marcher) et le sous-titre affiché. La piste audio
+  automatique (`usePersoAudio`) s'applique au nouveau chargement comme à
+  n'importe quel autre.
+- **Échec.** Erreur critique de la nouvelle source : toast « Source en échec »
+  avec le titre de la source et le message, le bouton Sources reste dans la
+  barre. Rien n'est choisi à la place.
+- **Sous-titres.** stremio-video vide ses pistes ajoutées au déchargement, et
+  `useAlassSync` repart de zéro à chaque flux : aucune piste synchro auto de
+  l'ancienne source ne reste proposée. Ensuite, selon le sous-titre affiché
+  avant :
+  - FR (addon, synchro auto, Meilleur FR ou piste intégrée) : Meilleur FR
+    relancé tout seul (déclencheur `switch` du service, API 4), comme un clic,
+    donc aussi sans index ; le service répond « non lancé » en repli audio, et
+    l'invite propose alors le bouton « Meilleur FR » ;
+  - autre langue (addon) : invite « Resynchroniser », qui sélectionne
+    l'équivalent dans la nouvelle source (même fichier de l'addon, sinon même
+    langue, addon et libellé) et lance Synchro auto dessus ; piste intégrée :
+    rien (elle vient avec le nouveau fichier) ;
+  - aucun : comme un nouveau chargement, sauf si ce choix était manuel (pas de
+    Meilleur FR automatique par-dessus).
+- **Journal.** `sources-open` (nombre de sources et d'addons, rang de la source
+  en cours), `source-chosen` (rang, addon, titre sans URL, cache RD, position,
+  vitesse, zoom, sous-titre), `source-loaded` (position demandée et atteinte,
+  délai), `source-failed` (code), `source-subtitles` (Meilleur FR relancé,
+  invite, resynchro), plus les `best-*` habituels avec `trigger=switch`.
+
+### Limites connues
+
+- L'état du cache ne se lit que dans les libellés des addons connus (Torrentio,
+  Comet, MediaFusion et ceux qui écrivent `RD+`) : un autre addon n'a ni badge
+  ni confirmation.
+- Le service doit être en API 4 (`update-service.ps1`) : sinon l'UI affiche
+  « service incompatible » et ni Synchro auto ni Meilleur FR ne partent.
 
 ### État
 
