@@ -6,7 +6,6 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import classNames from 'classnames';
-import { useTranslation } from 'react-i18next';
 import { MultiselectMenu, TextInput, Toggle } from 'stremio/components';
 import { Group, Row } from 'stremio/routes/Settings/components';
 import { formatList, loadSettings, parseList, saveSettings, saveVideoScale, VIDEO_SCALE_LABELS, VIDEO_SCALES } from './settings';
@@ -14,7 +13,7 @@ import type { VideoScale } from './settings';
 import { formatSpeed, readDefaultSpeed, sessionStore } from './speed';
 import { BEST_MAX_LIMIT, loadSettings as loadAlassSettings, saveBestSettings } from '../autosync/settings';
 import styles from './PersoSettings.less';
-import { FEATURES, featureStatus, setAllDisabled, setFeatureEnabled } from '../features';
+import { FEATURES, featureNotes, featureStatus, setAllDisabled, setFeatureEnabled } from '../features';
 import type { Feature, FeatureId, FeatureState } from '../features';
 import { useFeatureState } from '../useFeatures';
 
@@ -63,39 +62,36 @@ const ListField = ({ list, placeholder, label, onSave }: ListFieldProps) => {
     );
 };
 
-const featureName = (id: FeatureId) => FEATURES.find((feature) => feature.id === id)?.name ?? id;
-
-// Why a feature that is switched on does not run.
-const inactiveNote = (feature: Feature, state: FeatureState) => {
-    const status = featureStatus(feature.id, state);
-    if (status.reason === 'all-off') return ' Inactif : tout est désactivé.';
-    if (status.reason === 'requires' && status.missing) return ` Inactif : nécessite « ${featureName(status.missing)} ».`;
-    return '';
-};
-
 type FeatureRowsProps = {
     feature: Feature,
     state: FeatureState,
     children?: React.ReactNode,
 };
 
-// A feature's switch, then its settings.
+// A feature's switch, small lines under it (what does not run, the date it was
+// added), then its settings. Its switch is greyed while a feature it needs is off.
 const FeatureRows = ({ feature, state, children }: FeatureRowsProps) => {
     const own = !state.off.includes(feature.id);
-    const enabled = featureStatus(feature.id, state).enabled;
+    const status = featureStatus(feature.id, state);
+    const enabled = status.enabled;
+    const blocked = status.reason === 'requires';
     const toggle = useMemo(() => ({
         checked: own,
         onClick: () => setFeatureEnabled(feature.id, !own),
     }), [feature.id, own]);
     return (
-        <div className={classNames(styles['feature'], { [styles['inactive']]: !enabled })}>
+        <div className={classNames(styles['feature'], { [styles['inactive']]: !enabled, [styles['blocked']]: blocked })}>
             <Row
+                className={styles['feature-row']}
                 rowId={`fork-${feature.id}`}
                 label={feature.name}
-                description={`${feature.description}${inactiveNote(feature, state)}`}
+                description={feature.description}
             >
-                <Toggle aria-label={feature.name} {...toggle} />
+                <Toggle className={styles['feature-toggle']} aria-label={feature.name} disabled={blocked} {...toggle} />
             </Row>
+            <div className={styles['notes']}>
+                {featureNotes(feature.id, state).map((note) => <div key={note} className={styles['note']}>{note}</div>)}
+            </div>
             {children ? <div className={styles['feature-settings']}>{children}</div> : null}
         </div>
     );
@@ -107,7 +103,6 @@ const PersoSettings = () => {
         checked: features.allOff,
         onClick: () => setAllDisabled(!features.allOff),
     }), [features.allOff]);
-    const { t } = useTranslation();
     const [settings, setSettings] = useState(() => loadSettings());
     const { videoScale } = settings;
     const startSpeed = useMemo(() => readDefaultSpeed(sessionStore()), []);
@@ -123,15 +118,15 @@ const PersoSettings = () => {
     }, [update]);
 
     const videoScaleSelect = useMemo(() => ({
-        options: VIDEO_SCALES.map((scale) => ({ value: scale, label: t(VIDEO_SCALE_LABELS[scale]) })),
+        options: VIDEO_SCALES.map((scale) => ({ value: scale, label: VIDEO_SCALE_LABELS[scale] })),
         value: videoScale,
-        title: () => t(VIDEO_SCALE_LABELS[videoScale]),
+        title: () => VIDEO_SCALE_LABELS[videoScale],
         onSelect: (value: VideoScale) => {
             if (!VIDEO_SCALES.includes(value)) return;
             saveVideoScale(value);
             setSettings(loadSettings());
         },
-    }), [videoScale, t]);
+    }), [videoScale]);
 
     // Meilleur FR (src/custom/autosync): stored with the sync settings.
     const [alass, setAlass] = useState(() => loadAlassSettings());

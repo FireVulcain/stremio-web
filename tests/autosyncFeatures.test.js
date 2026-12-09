@@ -38,7 +38,7 @@ const setup = (off = [], allOff = false) => {
         off: jest.fn(),
     };
     const UpstreamSpeedMenu = function UpstreamSpeedMenu() { return null; };
-    const passthrough = (name) => function Stub() { return name; };
+    const passthrough = (name) => Object.assign(function Stub() { return name; }, { stub: name });
     const loader = createLoader({
         react: react.React,
         'stremio/common': {
@@ -55,6 +55,7 @@ const setup = (off = [], allOff = false) => {
         'stremio/routes/Player/SpeedMenu': { __esModule: true, default: UpstreamSpeedMenu },
         'stremio/components': { Button: passthrough('Button'), Transition: passthrough('Transition'), MultiselectMenu: passthrough('MultiselectMenu'), TextInput: passthrough('TextInput'), Toggle: passthrough('Toggle') },
         'stremio/components/Slider': { __esModule: true, default: passthrough('Slider') },
+        'stremio/routes/Settings/components': { Group: passthrough('Group'), Row: passthrough('Row') },
         'react-i18next': { useTranslation: () => ({ t: (key) => key }) },
         '@stremio/stremio-icons/react': { __esModule: true, default: passthrough('Icon') },
         classnames: (...names) => names.filter((name) => typeof name === 'string').join(' '),
@@ -110,7 +111,7 @@ describe('registry', () => {
         for (const feature of features.FEATURES) {
             expect(feature.name.length).toBeGreaterThan(3);
             expect(feature.description).not.toMatch(/\n/);
-            expect(feature.description.length).toBeLessThan(220);
+            expect(feature.description.length).toBeLessThan(260);
             expect(feature.added).toMatch(/^\d{4}-\d{2}-\d{2}$/);
             expect(Array.isArray(feature.settings)).toBe(true);
             expect(Array.isArray(feature.hooks)).toBe(true);
@@ -379,5 +380,92 @@ describe('Tout désactiver: the official player', () => {
         react.render(() => loader.load('src/custom/useFeatures.ts').useFeatureLog());
         await flush();
         expect(fetchCalls).toEqual([]);
+    });
+});
+
+// The settings page as a tree: the fork's own components are called, the
+// stubs (Row, Toggle...) stay elements.
+const expand = (node) => {
+    if (Array.isArray(node)) return node.map(expand);
+    if (!node || typeof node !== 'object' || !node.props) return node;
+    if (typeof node.type === 'function' && !node.type.stub) return expand(node.type(node.props));
+    return { ...node, props: { ...node.props, children: expand(node.props.children) } };
+};
+const findAll = (node, test, found = []) => {
+    if (Array.isArray(node)) node.forEach((child) => findAll(child, test, found));
+    else if (node && typeof node === 'object' && node.props) {
+        if (test(node)) found.push(node);
+        findAll(node.props.children, test, found);
+    }
+    return found;
+};
+const textOf = (node) => Array.isArray(node) ? node.map(textOf).join('') :
+    node && typeof node === 'object' ? textOf(node.props?.children) : node === null || node === undefined || node === false ? '' : String(node);
+
+describe('settings page', () => {
+    const renderPage = (page) => {
+        const PersoSettings = page.loader.load('src/custom/perso/PersoSettings.tsx').default;
+        return page.react.render(() => expand(PersoSettings()));
+    };
+    const rowOf = (tree, rowId) => findAll(tree, (node) => node.props.rowId === rowId)[0];
+    const notesOf = (tree, id) => {
+        const feature = findAll(tree, (node) => findAll(node.props.children, (child) => child.props.rowId === `fork-${id}`).length > 0 && typeof node.props.className === 'string' && node.props.className.includes('feature'));
+        return findAll(feature[feature.length - 1], (node) => node.props.className === 'note').map(textOf);
+    };
+
+    test('each feature shows the date it was added', () => {
+        const page = setup();
+        expect(page.features.formatAdded('2026-12-09')).toBe('9 décembre 2026');
+        const tree = renderPage(page);
+        for (const feature of page.features.FEATURES) {
+            expect(notesOf(tree, feature.id)).toContain(`ajouté le ${page.features.formatAdded(feature.added)}`);
+        }
+    });
+
+    test('a feature needing one that is off: its switch greyed, "nécessite" shown', () => {
+        const page = setup(['sources']);
+        const tree = renderPage(page);
+        const toggle = findAll(rowOf(tree, 'fork-bestAfterSwitch'), (node) => node.type.stub === 'Toggle')[0];
+        expect(toggle.props.disabled).toBe(true);
+        expect(notesOf(tree, 'bestAfterSwitch')).toContain('nécessite : Tiroir des sources');
+        const sources = findAll(rowOf(tree, 'fork-sources'), (node) => node.type.stub === 'Toggle')[0];
+        expect(sources.props.disabled).toBe(false);
+    });
+
+    test('its parts needing Meilleur FR or the sync are named when those are off', () => {
+        const page = setup(['bestFr', 'alassSync']);
+        const notes = notesOf(renderPage(page), 'bestAfterSwitch');
+        expect(notes).toContain('Relance de Meilleur FR inactive, nécessite : Meilleur FR');
+        expect(notes).toContain('Proposition de resynchroniser inactive, nécessite : Synchro auto (alass)');
+        expect(notesOf(renderPage(setup()), 'bestAfterSwitch')).toEqual(['ajouté le 9 décembre 2026']);
+    });
+
+    test('the zoom menu speaks French', () => {
+        const page = setup();
+        const menu = findAll(rowOf(renderPage(page), 'persoVideoScale'), (node) => node.type.stub === 'MultiselectMenu')[0];
+        expect(menu.props.options.map((option) => option.label)).toEqual(['Ajusté', 'Recadré', 'Étiré']);
+        expect(menu.props.title()).toBe('Recadré');
+    });
+
+    test('the start speed shows the value mpv reported at the first video', () => {
+        const session = memoryStorage();
+        global.window = { sessionStorage: session };
+        try {
+            const page = setup();
+            expect(textOf(rowOf(renderPage(page), 'persoStartSpeed').props.children)).toBe('Lue à la première vidéo');
+            page.react.unmount();
+            const usePersoVideo = page.loader.load('src/custom/perso/usePersoVideo.ts').default;
+            const video = { state: { manifest: { name: 'ShellVideo', props: [] }, playbackSpeed: 1 }, setPlaybackSpeed: jest.fn(), setVideoScale: jest.fn() };
+            page.react.render(() => usePersoVideo(video, null));
+            page.shellListeners.filter(({ name }) => name === 'mpv-prop-change').forEach(({ listener }) => {
+                listener({ name: 'speed', data: 1.4 });
+                listener({ name: 'speed', data: 2 });
+            });
+            page.react.unmount();
+            // The settings page opened afterwards (a new mount).
+            expect(textOf(rowOf(renderPage(page), 'persoStartSpeed').props.children)).toBe('1,4x');
+        } finally {
+            delete global.window;
+        }
     });
 });

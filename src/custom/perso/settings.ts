@@ -4,11 +4,12 @@ export type VideoScale = 'contain' | 'cover' | 'fill';
 
 export const VIDEO_SCALES: VideoScale[] = ['contain', 'cover', 'fill'];
 
-// Labels already translated by Stremio, the same as the player's zoom button.
+// In French, as Stremio's French translation names them (PLAYER_SCALE_*): the
+// settings are in French whatever the interface language.
 export const VIDEO_SCALE_LABELS: Record<VideoScale, string> = {
-    contain: 'PLAYER_SCALE_FIT',
-    cover: 'PLAYER_SCALE_CROP',
-    fill: 'PLAYER_SCALE_STRETCH',
+    contain: 'Ajusté',
+    cover: 'Recadré',
+    fill: 'Étiré',
 };
 
 // "cover" is mpv's `panscan=1.0`: the picture fills the screen, edges cropped.

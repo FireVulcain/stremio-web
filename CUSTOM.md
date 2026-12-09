@@ -30,8 +30,11 @@ Inventaire de tout ce que le fork ajoute au lecteur, dans l'ordre du registre
 `src/custom/features.ts` (même nom, description, date ; régénérer cette liste
 quand le registre change, le test `tests/autosyncFeatures.test.js` vérifie
 qu'il n'y manque rien). Chaque fonctionnalité a son interrupteur dans
-Paramètres > Lecteur > Autosync / perso, ses réglages en retrait dessous. Tout
-est activé par défaut, l'état est en `localStorage` (clé `autosyncFeatures`).
+Paramètres > Lecteur > Autosync / perso, sa date d'ajout et ce qui ne tourne
+pas (« nécessite : ... ») en petites lignes sous sa description, ses réglages
+en retrait dessous. L'interrupteur d'une fonctionnalité dont une autre
+nécessaire est désactivée est grisé. Tout est activé par défaut, l'état est en
+`localStorage` (clé `autosyncFeatures`).
 Un changement s'applique au prochain chargement du lecteur.
 
 **Tout désactiver** remet le lecteur dans l'état du Stremio officiel : toutes
@@ -69,7 +72,9 @@ Bouton du menu des sous-titres, et lancement automatique au chargement : teste l
 Après un changement dans le tiroir des sources : Meilleur FR relancé si un sous-titre FR était affiché, sinon proposition de resynchroniser le même sous-titre.
 
 - Ajoutée le 2026-12-09.
-- Nécessite : « Tiroir des sources ».
+- Nécessite : « Tiroir des sources » (interrupteur grisé sinon).
+- Relance de Meilleur FR : nécessite « Meilleur FR ».
+- Proposition de resynchroniser : nécessite « Synchro auto (alass) ».
 - Réglages : aucun.
 - Points d'accroche : `Player.js`.
 - Désactivée : Le sous-titre de l'ancienne source n'est pas repris : la nouvelle source est un chargement ordinaire (Meilleur FR automatique compris, s'il est activé).
@@ -94,7 +99,7 @@ Aperçu de l'image au survol de la barre, lu à la demande par le service local 
 
 ### Piste audio automatique (`audioAuto`)
 
-À chaque vidéo, choisit la piste audio : langue préférée, sinon celle de Stremio, jamais une langue exclue (doublage russe ou ukrainien).
+À chaque vidéo : la première langue préférée présente, sinon la langue audio de Stremio si elle n'est pas exclue, sinon la première piste hors langues exclues. Jamais une langue exclue (doublage russe ou ukrainien).
 
 - Ajoutée le 2026-12-08.
 - Réglages : « Langues exclues », « Langues préférées », « Marqueurs de doublage russe ».
@@ -844,8 +849,17 @@ désactiver ».
 - **Vitesse.** Désactivée, les deux lignes d'upstream de Player.js reviennent
   (vitesse gardée dans l'état du flux, réappliquée au chargement).
 - **Dépendance.** « Sous-titre après un changement de source » nécessite le
-  tiroir des sources ; sa branche FR agit seulement avec Meilleur FR, sa
-  branche « Resynchroniser » seulement avec la synchro.
+  tiroir des sources (`requires`, interrupteur grisé sans lui) ; sa relance de
+  Meilleur FR agit seulement avec Meilleur FR, sa proposition de
+  resynchroniser seulement avec la synchro (`parts`, nommées sous la
+  description quand elles ne tournent pas).
+- **Retouches après le premier test** : date d'ajout sous chaque description,
+  zoom en français dans le menu (Ajusté, Recadré, Étiré, au lieu des
+  traductions de Stremio, qui donnaient « Crop »), description exacte de la
+  piste audio (la langue de Stremio exclue mène à la première piste hors
+  liste noire : c'était déjà le comportement, testé), vitesse au démarrage
+  relue à chaque ouverture des Paramètres (testé : 1,4x après la première
+  vidéo).
 - **Reprise des anciens réglages.** `thumbsEnabled` et `audioAuto` (perso)
   deviennent les interrupteurs « Miniatures » et « Piste audio
   automatique », une fois, au premier chargement du registre.
@@ -865,5 +879,6 @@ désactiver ».
 
 ### État
 
-2026-12-09 : codé, tests (jest), build et service de dev ; test dans la
-coquille à faire.
+2026-12-09 : écran validé dans la coquille (« Tout désactiver » : lecteur
+identique au Stremio officiel, tout revient en le réactivant), retouches
+faites et testées (jest).

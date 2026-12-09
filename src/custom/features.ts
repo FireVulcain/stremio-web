@@ -26,6 +26,8 @@ export type Feature = {
     added: string,
     // Features it needs: off while one of them is off.
     requires?: FeatureId[],
+    // Parts of it that need another feature: only that part is off without it.
+    parts?: { name: string, requires: FeatureId }[],
     // Its settings, shown under its switch (labels of the Settings rows).
     settings: string[],
     // Upstream files it hooks into (see CUSTOM.md, "Points d'accroche").
@@ -60,6 +62,10 @@ export const FEATURES: Feature[] = [
         description: 'Après un changement dans le tiroir des sources : Meilleur FR relancé si un sous-titre FR était affiché, sinon proposition de resynchroniser le même sous-titre.',
         added: '2026-12-09',
         requires: ['sources'],
+        parts: [
+            { name: 'Relance de Meilleur FR', requires: 'bestFr' },
+            { name: 'Proposition de resynchroniser', requires: 'alassSync' },
+        ],
         settings: [],
         hooks: ['Player.js'],
         whenOff: 'Le sous-titre de l\'ancienne source n\'est pas repris : la nouvelle source est un chargement ordinaire (Meilleur FR automatique compris, s\'il est activé).',
@@ -85,7 +91,7 @@ export const FEATURES: Feature[] = [
     {
         id: 'audioAuto',
         name: 'Piste audio automatique',
-        description: 'À chaque vidéo, choisit la piste audio : langue préférée, sinon celle de Stremio, jamais une langue exclue (doublage russe ou ukrainien).',
+        description: 'À chaque vidéo : la première langue préférée présente, sinon la langue audio de Stremio si elle n\'est pas exclue, sinon la première piste hors langues exclues. Jamais une langue exclue (doublage russe ou ukrainien).',
         added: '2026-12-08',
         settings: ['Langues exclues', 'Langues préférées', 'Marqueurs de doublage russe'],
         hooks: ['Player.js'],
@@ -257,6 +263,35 @@ export const featureSummary = (state: FeatureState = featureState()) => {
         on: on.join(',') || 'aucune',
         off: off.join(',') || 'aucune',
     };
+};
+
+// --- Settings page ---------------------------------------------------------
+
+const MONTHS = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
+
+// "2026-12-09" -> "9 décembre 2026" (no Date: no time zone shift).
+export const formatAdded = (added: string) => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(added);
+    if (!match) return added;
+    return `${Number(match[3])} ${MONTHS[Number(match[2]) - 1]} ${match[1]}`;
+};
+
+const featureName = (id: FeatureId) => byId(id)?.name ?? id;
+
+// The small lines under a feature's description: why it does not run, the
+// parts of it that do not run, and the date it was added.
+export const featureNotes = (id: FeatureId, state: FeatureState = featureState()) => {
+    const feature = byId(id);
+    const notes: string[] = [];
+    if (!feature) return notes;
+    const status = featureStatus(id, state);
+    if (status.reason === 'all-off') notes.push('inactif : tout est désactivé');
+    if (status.reason === 'requires' && status.missing) notes.push(`nécessite : ${featureName(status.missing)}`);
+    for (const part of feature.parts ?? []) {
+        if (!featureStatus(part.requires, state).enabled) notes.push(`${part.name} inactive, nécessite : ${featureName(part.requires)}`);
+    }
+    notes.push(`ajouté le ${formatAdded(feature.added)}`);
+    return notes;
 };
 
 // --- Shortcuts (feature "shortcuts") -----------------------------------------

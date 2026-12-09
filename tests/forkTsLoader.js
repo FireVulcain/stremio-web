@@ -43,7 +43,8 @@ const createLoader = (mocks = {}) => {
 
     const makeRequire = (dir) => (spec) => {
         if (Object.prototype.hasOwnProperty.call(mocks, spec)) return mocks[spec];
-        if (spec.endsWith('.less')) return {};
+        // CSS modules: each class name is its own key.
+        if (spec.endsWith('.less')) return new Proxy({}, { get: (_target, key) => (key === '__esModule' ? false : String(key)) });
         if (spec.startsWith('.')) {
             const file = resolveFile(path.join(dir, spec));
             if (file === null) throw new Error(`forkTsLoader: ${spec} not found from ${dir}`);

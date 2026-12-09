@@ -34,3 +34,25 @@
         opacity: 0.5;
     }
 }
+
+// Small lines under a feature's description: what does not run, the date it
+// was added. Pulled up under the description, in the row's own inset.
+.feature {
+    .notes {
+        margin-top: -0.6rem;
+        padding: 0 1.25rem 0.6rem;
+    }
+
+    .note {
+        font-size: 0.75rem;
+        line-height: 1.4;
+        color: var(--foreground-color-primary);
+        opacity: 0.4;
+    }
+
+    // A feature it needs is off: its switch is greyed.
+    &.blocked .feature-toggle {
+        opacity: 0.4;
+        pointer-events: none;
+    }
+}

@@ -232,6 +232,13 @@ describe('chooseAudioTrack', () => {
         expect(choice).toMatchObject({ trackId: 'EMBEDDED_2', reason: 'first-allowed' });
     });
 
+    it('Stremio\'s language excluded and no preference: the first track not excluded', () => {
+        const tracks = [track(1, 'rus', null), track(2, 'eng', null), track(3, 'jpn', null)];
+        expect(audio.chooseAudioTrack(tracks, { ...RULES, stremioLanguages: ['rus', null] })).toMatchObject({ trackId: 'EMBEDDED_2', reason: 'first-allowed' });
+        // Stremio's second language, if not excluded, comes first.
+        expect(audio.chooseAudioTrack(tracks, { ...RULES, stremioLanguages: ['rus', 'jpn'] })).toMatchObject({ trackId: 'EMBEDDED_3', reason: 'stremio-language' });
+    });
+
     it('leaves the choice to Stremio when every track is blacklisted', () => {
         const choice = audio.chooseAudioTrack([track(1, 'rus', null), track(2, 'und', 'Дубляж')], RULES);
         expect(choice).toMatchObject({ trackId: null, reason: 'all-blacklisted' });
