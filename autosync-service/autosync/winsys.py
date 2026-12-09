@@ -198,6 +198,27 @@ def image_path(pid: int) -> str | None:
         kernel32.CloseHandle(handle)
 
 
+kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(ctypes.c_ulonglong),) * 4
+kernel32.GetSystemTimePreciseAsFileTime.argtypes = (ctypes.POINTER(ctypes.c_ulonglong),)
+
+
+def process_age_ms(pid: int | None = None) -> float | None:
+    """Milliseconds since the process was created (this one by default), or None."""
+    handle = kernel32.GetCurrentProcess() if pid is None else         kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        created, ended, kernel, user, now = (ctypes.c_ulonglong() for _ in range(5))
+        if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(ended), ctypes.byref(kernel),
+                                        ctypes.byref(user)):
+            return None
+        kernel32.GetSystemTimePreciseAsFileTime(ctypes.byref(now))
+        return (now.value - created.value) / 10_000  # FILETIME: 100 ns
+    finally:
+        if pid is not None:
+            kernel32.CloseHandle(handle)
+
+
 def kill_tree(pid: int, timeout_s: float = 10.0) -> bool:
     """Ends a process and its children (taskkill /T /F). True once it is gone."""
     subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL,

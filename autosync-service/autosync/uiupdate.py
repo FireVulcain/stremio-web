@@ -24,11 +24,12 @@ import re
 import shutil
 import stat
 import subprocess
+import time
 import urllib.error
 import urllib.request
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable
@@ -60,6 +61,8 @@ class UpdateResult:
     status: str  # up-to-date, updated, network-error, verification-failed
     version: str | None
     detail: str = ""
+    # Duration of each step in ms (version.json, download, sha256, attestation, install).
+    timings: dict[str, int] = field(default_factory=dict)
 
 
 def http_fetch(url: str, dest: Path, max_bytes: int, timeout_s: float = TIMEOUT_S) -> None:
@@ -194,10 +197,12 @@ def set_current(webui: Path, version: str) -> None:
     os.replace(temp, webui / "current.txt")
 
 
-def prune(webui: Path, keep: int = KEEP_VERSIONS) -> None:
+def prune(webui: Path, keep: int = KEEP_VERSIONS, protect: str | None = None) -> None:
+    """Keeps the current version and the most recent others (keep in all), and
+    never removes `protect` (the version being served)."""
     current = current_version(webui)
     others = sorted((path for path in webui.iterdir()
-                     if path.is_dir() and VERSION.match(path.name) and path.name != current),
+                     if path.is_dir() and VERSION.match(path.name) and path.name not in (current, protect)),
                     key=lambda path: path.stat().st_mtime, reverse=True)
     for path in others[keep - 1 if current else keep:]:
         shutil.rmtree(path, ignore_errors=True)
@@ -208,22 +213,38 @@ def prune(webui: Path, keep: int = KEEP_VERSIONS) -> None:
 def update(webui: Path, gh: str | None,
            fetch: Callable[[str, Path, int], None] = http_fetch,
            verify: Callable[[str | None, Path, Path], dict | None] = gh_verify,
-           base_url: str = RELEASE_URL) -> UpdateResult:
+           base_url: str = RELEASE_URL, protect: str | None = None) -> UpdateResult:
+    """Installs the release's version if it is new and verified. protect: the
+    version being served right now (background update), never removed."""
     webui.mkdir(parents=True, exist_ok=True)
     installed = current_version(webui)
     work = webui / f".tmp-{uuid.uuid4().hex}"
     work.mkdir()
+    timings: dict[str, int] = {}
+    clock = [time.monotonic()]
+
+    def lap(name: str) -> None:
+        now = time.monotonic()
+        timings[name] = round((now - clock[0]) * 1000)
+        clock[0] = now
+
+    def result(status: str, version: str | None, detail: str = "") -> UpdateResult:
+        return UpdateResult(status, version, detail, timings)
+
     try:
         fetch(base_url + "version.json", work / "version.json", MAX_SIZES["version.json"])
         info = read_version(work / "version.json")
+        lap("version.json")
         version = info["version"]
         if version == installed:
-            return UpdateResult("up-to-date", installed)
+            return result("up-to-date", installed)
         for name in ("webui.zip", "attestation.sigstore.json"):
             fetch(base_url + name, work / name, MAX_SIZES[name])
+        lap("download")
         log.info("web UI %s found in the release (commit %s, built %s)", version, info.get("commit", "?"),
                  info.get("builtAt", "?"))
         digest = sha256_file(work / "webui.zip")
+        lap("sha256")
         if digest != info["sha256"]:
             log.error("web UI %s: SHA-256 KO: webui.zip is %s, version.json says %s", version, digest, info["sha256"])
             raise VerificationError(f"empreinte SHA-256 de webui.zip inattendue ({digest}, attendue {info['sha256']})")
@@ -232,6 +253,7 @@ def update(webui: Path, gh: str | None,
         for name in ("webui.zip", "version.json"):
             try:
                 attested[name] = verify(gh, work / name, work / "attestation.sigstore.json") or {}
+                lap(f"attestation {name}")
             except VerificationError as error:
                 log.error("web UI %s: attestation KO for %s: %s", version, name, error)
                 raise
@@ -244,15 +266,18 @@ def update(webui: Path, gh: str | None,
         (extracted / "verified.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
         target = webui / version
         if target.exists():
+            if version == protect:
+                raise VerificationError(f"la version {version} est servie mais n'est pas la version courante")
             shutil.rmtree(target)
         os.replace(extracted, target)
         set_current(webui, version)
-        prune(webui)
-        return UpdateResult("updated", version, f"remplace {installed or 'aucune'}")
+        prune(webui, protect=protect)
+        lap("install")
+        return result("updated", version, f"remplace {installed or 'aucune'}")
     except NetworkError as error:
-        return UpdateResult("network-error", installed, str(error))
+        return result("network-error", installed, str(error))
     except VerificationError as error:
-        return UpdateResult("verification-failed", installed, str(error))
+        return result("verification-failed", installed, str(error))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

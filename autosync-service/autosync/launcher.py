@@ -7,16 +7,20 @@ shortcut (pythonw, no console):
    ffmpeg and alass all end with this process, even when it is killed;
 2. single instance: the lock of the service (data/service.lock);
 3. a Stremio shell already open: proposes to close it (Yes/No);
-4. the official Stremio started with Windows: proposes to disable it;
-5. local.strem.io must resolve to 127.0.0.1 only;
-6. ports 80 and 11488 must be free, or a message names the process holding them;
-7. web UI update from the release (uiupdate.py), never fatal;
-8. in this same process: the service on 127.0.0.1:11488 and the web UI on
-   127.0.0.1:80 (Host local.strem.io);
-9. the official shell on http://local.strem.io/, with
+4. local.strem.io must resolve to 127.0.0.1 only;
+5. ports 80 and 11488 must be free, or a message names the process holding them;
+6. the installed, verified web UI (the update runs first only when none is);
+7. in this same process: the service on 127.0.0.1:11488 and the web UI on
+   127.0.0.1:80 (Host local.strem.io); the web framework is imported in a
+   thread from the start, while steps 1 to 6 run;
+8. /health answers, then the official shell on http://local.strem.io/, with
    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS for that process only, no NO_CORS;
+9. with the shell open: compatibility, binaries, environment and autostart
+   checks, then the web UI update in the background (applied at the next start);
 10. waits for the real end of the shell (not its window: it can stay in the
     notification area), then stops the listeners and exits.
+
+Each startup step logs its duration (`startup <step>: <n> ms`).
 
 Install folder (--home, %LOCALAPPDATA%\\StremioAutosync by default): config.json,
 data\\, logs\\ (rotating), webui\\, bin\\alass-cli.exe.
@@ -25,7 +29,8 @@ data\\, logs\\ (rotating), webui\\, bin\\alass-cli.exe.
 from __future__ import annotations
 
 import argparse
-import asyncio
+import contextlib
+import importlib
 import json
 import logging
 import os
@@ -46,6 +51,25 @@ SHELL_NAME = "stremio-shell-ng.exe"
 UI_URL = "http://local.strem.io/"
 SHELL_BROWSER_ARGS = "--unsafely-treat-insecure-origin-as-secure=http://local.strem.io"
 EXIT_OK, EXIT_ERROR, EXIT_CANCELLED, EXIT_ALREADY_RUNNING = 0, 1, 2, 3
+
+
+class StartupClock:
+    """Duration of each startup step, in the log: `startup <step>: <n> ms`."""
+
+    def __init__(self, before_ms: float = 0.0) -> None:
+        # before_ms: time spent before main() (Python start, imports).
+        self.origin = time.monotonic() - before_ms / 1000
+
+    def since_origin_ms(self) -> int:
+        return round((time.monotonic() - self.origin) * 1000)
+
+    @contextlib.contextmanager
+    def step(self, name: str):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            log.info("startup %s: %d ms", name, round((time.monotonic() - start) * 1000))
 
 
 def default_home() -> Path:
@@ -109,6 +133,8 @@ class Servers:
         self.thread = threading.Thread(target=self._run, name="servers", daemon=True)
 
     def _run(self) -> None:
+        import asyncio
+
         async def serve() -> None:
             await asyncio.gather(*(server.serve() for server in self.servers))
 
@@ -136,7 +162,8 @@ class Servers:
 
 class Launcher:
     def __init__(self, home: Path, settings: Settings, options: dict, interactive: bool = True,
-                 update_ui: bool = True) -> None:
+                 update_ui: bool = True, clock: StartupClock | None = None) -> None:
+        self.clock = clock or StartupClock()
         self.home = home
         self.settings = settings
         self.options = options
@@ -266,14 +293,25 @@ class Launcher:
         self.tell(f"Ports déjà utilisés :\n{lines}\n\nFerme ce programme puis relance Stremio Autosync.")
         return False
 
-    def update_web_ui(self) -> None:
+    def update_web_ui(self, serving: str | None = None) -> None:
+        """serving: the version the UI server uses (background update after the
+        shell started). A new version then applies at the next start."""
         from . import uiupdate
         gh = self.options.get("gh") or _which("gh")
-        result = uiupdate.update(self.webui, gh)
+        started = time.monotonic()
+        result = uiupdate.update(self.webui, gh, protect=serving)
+        log.info("web UI update%s: %d ms", " (background)" if serving else "",
+                 round((time.monotonic() - started) * 1000))
+        if result.timings:
+            log.info("web UI update steps: %s", ", ".join(f"{name} {ms} ms" for name, ms in result.timings.items()))
         if result.status == "up-to-date":
             log.info("web UI %s is up to date", result.version)
         elif result.status == "updated":
             log.info("web UI updated to %s (%s)", result.version, result.detail)
+            if serving:
+                log.info("web UI %s applies at the next start (%s served until then)", result.version, serving)
+                self.notify("Stremio Autosync", f"Nouvelle version prête ({result.version}). "
+                            "Elle s'appliquera au prochain lancement.")
         elif result.status == "network-error":
             log.warning("web UI update skipped (network): %s; keeping %s", result.detail, result.version)
         else:
@@ -291,6 +329,25 @@ class Launcher:
             log.error("web UI and service are incompatible (API %d needed, %d here): run update-service.ps1",
                       needed, API_VERSION)
 
+    def wait_health(self, timeout_s: float = 10.0) -> bool:
+        """GET /health as the UI does (Origin of the UI): True once it answers 200."""
+        import urllib.request
+
+        origin = f"http://{self.settings.ui_host}"
+        request = urllib.request.Request(f"http://{HOST}:{self.settings.port}/health", headers={"Origin": origin})
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    if response.status == 200:
+                        return True
+            except OSError as error:
+                last = error
+            if time.monotonic() > deadline:
+                log.error("/health did not answer: %s", last)
+                return False
+            time.sleep(0.02)
+
     def shell_command(self) -> list[str] | None:
         shell = self.options.get("shell") or str(default_shell())
         command = shell if isinstance(shell, list) else [shell]
@@ -299,6 +356,16 @@ class Launcher:
                       f"son chemin dans {self.home / 'config.json'} (clé « shell »).")
             return None
         return [*command, f"--webui-url={UI_URL}"]
+
+    def watch_first_page(self, shell_at: float) -> None:
+        """Logs when the shell asks for the UI page (its WebView2 is up)."""
+        from . import uiserver
+
+        def first_page() -> None:
+            log.info("startup shell asked for the UI: %d ms after the shell started, %d ms since the shortcut",
+                     round((time.monotonic() - shell_at) * 1000), self.clock.since_origin_ms())
+
+        uiserver.first_page_hook = first_page
 
     def wait_shell(self, shell: subprocess.Popen) -> None:
         from . import winsys
@@ -318,13 +385,42 @@ class Launcher:
             log.info("shell goes on as pid %d", left[0].pid)
             winsys.wait_exit(left[0].pid)
 
+    def after_shell(self, ui_root: Path) -> threading.Thread | None:
+        """What the shell does not need to start: compatibility, binaries,
+        environment and autostart checks, then the web UI update in the
+        background (applied at the next start)."""
+        with self.clock.step("checks after the shell"):
+            self.check_api(ui_root)
+            missing = self.settings.check_binaries()
+            if missing:
+                log.error("missing binaries: %s", ", ".join(missing))
+            if self.options.get("check_global_environment", True):
+                self.check_global_environment()
+            if self.options.get("check_autostart", True):
+                self.check_autostart()
+        if not self.update_ui:
+            return None
+        thread = threading.Thread(target=self._background_update, args=(ui_root.name,), name="ui-update",
+                                  daemon=True)
+        thread.start()
+        return thread
+
+    def _background_update(self, serving: str) -> None:
+        try:
+            self.update_web_ui(serving=serving)
+        except Exception:
+            log.exception("web UI update crashed; keeping %s", serving)
+
     def run(self, update_only: bool = False) -> int:
         from . import winsys
-        from .server import acquire_instance_lock
+        from .instancelock import acquire_instance_lock
 
         log.info("launcher, service %s (API %d), home %s", VERSION, API_VERSION, self.home)
-        self.join_job()
-        lock, holder = acquire_instance_lock(self.settings.data_path / "service.lock")
+        step = self.clock.step
+        with step("job object"):
+            self.join_job()
+        with step("instance lock"):
+            lock, holder = acquire_instance_lock(self.settings.data_path / "service.lock")
         if lock is None:
             self.tell(f"Stremio Autosync est déjà lancé (PID {holder}).", warning=True)
             return EXIT_ALREADY_RUNNING
@@ -332,43 +428,62 @@ class Launcher:
             self.update_web_ui()
             return EXIT_OK if uiupdate_root(self.webui) else EXIT_ERROR
 
-        if self.options.get("check_global_environment", True):
-            self.check_global_environment()
-        if self.options.get("check_running_shell", True) and not self.close_running_shell():
-            return EXIT_CANCELLED
-        if self.options.get("check_autostart", True):
-            self.check_autostart()
-        if not self.check_resolution() or not self.check_ports():
-            return EXIT_ERROR
-        missing = self.settings.check_binaries()
-        if missing:
-            log.error("missing binaries: %s", ", ".join(missing))
-        if self.update_ui:
-            self.update_web_ui()
+        # Only what the shell needs before it starts: no other shell running,
+        # local.strem.io and the ports, an installed UI, the listeners and
+        # /health. The rest runs after the shell started (after_shell).
+        if self.options.get("check_running_shell", True):
+            with step("check running shell"):
+                if not self.close_running_shell():
+                    return EXIT_CANCELLED
+        with step("check local.strem.io and ports"):
+            if not self.check_resolution() or not self.check_ports():
+                return EXIT_ERROR
         ui_root = uiupdate_root(self.webui)
+        if ui_root is None and self.update_ui:
+            # First start: nothing to serve yet, the update has to run first.
+            log.info("no web UI installed: installing it before the shell")
+            with step("web UI first install"):
+                self.update_web_ui()
+            ui_root = uiupdate_root(self.webui)
         if ui_root is None:
             self.tell("Aucune interface installée et la mise à jour a échoué. Vérifie la connexion, puis "
                       f"relance. Détails : {Path(self.settings.log_dir) / 'service.log'}")
             return EXIT_ERROR
-        self.check_api(ui_root)
         command = self.shell_command()
         if command is None:
             return EXIT_ERROR
 
-        servers = Servers(self.settings, ui_root)
-        if not servers.start():
+        with step("imports of the service (started at launch)"):
+            servers = Servers(self.settings, ui_root)
+        with step("service and UI listening"):
+            started = servers.start()
+        if not started:
             log.error("listeners did not start: %r", servers.error)
             self.tell("Le service ou le serveur d'interface n'a pas démarré (ports "
                       f"{self.settings.port} et {self.settings.ui_port}). Détails : "
                       f"{Path(self.settings.log_dir) / 'service.log'}")
             return EXIT_ERROR
+        update = None
         try:
+            with step("/health"):
+                self.wait_health()
             log.info("starting the shell: %s", " ".join(command))
-            shell = subprocess.Popen(command, env=shell_environment(dict(os.environ)), cwd=str(Path(command[0]).parent),
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with step("shell process created"):
+                shell = subprocess.Popen(command, env=shell_environment(dict(os.environ)),
+                                         cwd=str(Path(command[0]).parent), stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            shell_at = time.monotonic()
+            log.info("startup total to the shell: %d ms since the shortcut", self.clock.since_origin_ms())
+            self.watch_first_page(shell_at)
+            update = self.after_shell(ui_root)
             self.wait_shell(shell)
         finally:
             servers.stop()
+            if update is not None and update.is_alive():
+                log.info("waiting for the web UI update to finish (60 s at most)")
+                update.join(60)
+                if update.is_alive():
+                    log.warning("web UI update still running at exit: it starts again next time")
             still = winsys.wait_ports_closed(HOST, [self.settings.port, self.settings.ui_port], 5.0)
             if still:
                 log.error("ports still open after stop: %s", still)
@@ -379,6 +494,32 @@ class Launcher:
             log.info("launcher stopped")
             lock.close()
         return EXIT_OK
+
+
+def _preload() -> None:
+    try:
+        importlib.import_module("autosync.server")
+    except Exception:  # the same import fails again, with its error, in Servers
+        pass
+
+
+def startup_origin() -> tuple[StartupClock, str]:
+    """Clock started at the shortcut: the venv's pythonw starts the base
+    interpreter as a child, so the parent process was created first."""
+    try:
+        from . import winsys
+        own = winsys.process_age_ms()
+        me = os.getpid()
+        parent = next((process.parent for process in winsys.processes() if process.pid == me), None)
+        parent_age = winsys.process_age_ms(parent) if parent else None
+    except (ImportError, OSError):
+        return StartupClock(), "process age unknown"
+    if own is None:
+        return StartupClock(), "process age unknown"
+    # A parent older than a few seconds is not the venv launcher (a console, the tests).
+    if parent_age is not None and own <= parent_age < own + 5000:
+        return StartupClock(parent_age), f"{own:.0f} ms in this process (imports), {parent_age:.0f} ms since the venv launcher"
+    return StartupClock(own), f"{own:.0f} ms in this process (imports), no venv launcher"
 
 
 def uiupdate_root(webui: Path) -> Path | None:
@@ -410,12 +551,16 @@ def main(argv: list[str] | None = None) -> int:
     if sys.platform != "win32":
         print("Le launcher est pour Windows seulement.", file=sys.stderr)
         return EXIT_ERROR
+    clock, before = startup_origin()
+    # The web framework takes most of the startup: import it while the checks run.
+    threading.Thread(target=_preload, name="preload", daemon=True).start()
     home = args.home.resolve()
     home.mkdir(parents=True, exist_ok=True)
     settings = launcher_settings(home)
     setup_logging(settings)
+    log.info("startup python: %s", before)
     launcher = Launcher(home, settings, read_options(home), interactive=not args.quiet,
-                        update_ui=not args.no_update)
+                        update_ui=not args.no_update, clock=clock)
     try:
         return launcher.run(update_only=args.update_ui)
     except Exception:

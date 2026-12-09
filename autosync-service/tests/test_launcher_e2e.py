@@ -103,6 +103,12 @@ class LauncherEndToEnd(unittest.TestCase):
         self.assert_ports_closed()
         self.assertTrue(self.winsys.wait_exit(report["grandchild"], 10), "grandchild of the shell still running")
         self.assertIn("launcher stopped", self.log())
+        # Startup timings in the log, and nothing optional before the shell.
+        log = self.log()
+        for step in ("startup python:", "startup check local.strem.io and ports:", "startup /health:",
+                     "startup total to the shell:", "startup shell asked for the UI:"):
+            self.assertIn(step, log)
+        self.assertLess(log.index("startup total to the shell"), log.index("startup checks after the shell"))
 
     def test_killed_launcher_ends_the_shell_and_its_children(self) -> None:
         self.configure("wait")

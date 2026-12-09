@@ -28,42 +28,87 @@ seule instance. Seul l'enfant travaille.
    launcher, même s'il est tué.
 2. **Une seule instance.** Verrou exclusif sur `data\service.lock` (avec le PID).
    S'il est pris : message « déjà lancé », et rien d'autre.
+Seul ce dont la coquille a besoin passe avant elle :
+
 3. **Coquille déjà ouverte** (`stremio-shell-ng.exe`, lancée sans la synchro) :
    question Oui/Non. Oui : elle est fermée (avec ses enfants), puis le
    démarrage continue. Non : rien n'est lancé.
-4. **Stremio officiel au démarrage de Windows** (clés Run, dossier Démarrage) :
-   question Oui/Non pour le désactiver, comme le fait le Gestionnaire des tâches
-   (réversible dans l'onglet Applications de démarrage). Une réponse Non est
-   retenue, la question ne revient pas. Une entrée commune à tous les
-   utilisateurs est seulement signalée (il faut les droits administrateur).
-5. **`local.strem.io`** doit résoudre vers 127.0.0.1 seulement. Sinon : message
+4. **`local.strem.io`** doit résoudre vers 127.0.0.1 seulement. Sinon : message
    avec la ligne à ajouter au fichier hosts, et arrêt.
-6. **Ports 80 et 11488** : ils doivent être libres. Sinon : message qui nomme le
+5. **Ports 80 et 11488** : ils doivent être libres. Sinon : message qui nomme le
    processus qui les tient (nom, PID, chemin ; « System (PID 4) » pour le
    service HTTP de Windows), et arrêt.
-7. **Mise à jour de l'UI** depuis la release `latest` (voir plus bas). Jamais
-   bloquante : en cas d'échec, la version installée reste.
-8. **Compatibilité** : le launcher écrit dans le journal la version d'API dont
-   l'UI a besoin (`serviceApiVersion` de `version.json`) et celle du service. Si
-   elles diffèrent : une ligne d'erreur qui demande `update-service.ps1`, et
-   l'UI affiche son toast « service incompatible ».
-9. **Service et UI** démarrent dans le processus. S'ils n'écoutent pas (port pris
-   entre-temps) : message et arrêt.
-10. **Coquille** : `stremio-shell-ng.exe --webui-url=http://local.strem.io/`.
+6. **UI installée** : celle de `webui\current.txt`, déjà vérifiée à son
+   installation. Au tout premier lancement seulement (aucune UI), la mise à
+   jour tourne avant la coquille.
+7. **Service et UI** démarrent dans le processus (le framework web est importé
+   en parallèle des étapes 1 à 6, dès le lancement). S'ils n'écoutent pas
+   (port pris entre-temps) : message et arrêt.
+8. **`/health`** : le launcher l'appelle comme l'UI (même Origin) et attend la
+   réponse.
+9. **Coquille** : `stremio-shell-ng.exe --webui-url=http://local.strem.io/`.
     `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--unsafely-treat-insecure-origin-as-secure=http://local.strem.io`
     est défini pour ce processus seulement, jamais en variable globale. Les
     autres variables `WEBVIEW2_*` héritées (un port de débogage, par exemple) et
-    `NO_CORS` ne lui sont pas transmises. Si une variable globale
-    `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` ouvre un port de débogage, le
-    launcher le signale à chaque démarrage.
+    `NO_CORS` ne lui sont pas transmises.
+
+Ensuite, coquille ouverte :
+
+10. **Vérifications sans effet sur le démarrage** : compatibilité (version
+    d'API dont l'UI a besoin, `serviceApiVersion` de `version.json`, contre
+    celle du service ; si elles diffèrent, une ligne d'erreur qui demande
+    `update-service.ps1`, et l'UI affiche son toast « service incompatible »),
+    binaires manquants, variable globale `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`
+    qui ouvrirait un port de débogage (signalée), et **Stremio officiel au
+    démarrage de Windows** (clés Run, dossier Démarrage) : question Oui/Non pour
+    le désactiver, comme le fait le Gestionnaire des tâches (réversible dans
+    l'onglet Applications de démarrage). Une réponse Non est retenue, la
+    question ne revient pas. Une entrée commune à tous les utilisateurs est
+    seulement signalée (il faut les droits administrateur).
+    Puis la **mise à jour de l'UI**, en arrière-plan (voir plus bas).
 11. **Fermeture** : le launcher attend la fin réelle du processus de la coquille,
     pas celle de sa fenêtre (elle peut rester dans la zone de notification). Si
     la coquille passe la main à un autre `stremio-shell-ng.exe` du Job, il
-    attend aussi celui-là. Ensuite il arrête le service et l'UI, vérifie que les
+    attend aussi celui-là. Une mise à jour encore en cours a 60 s pour finir
+    (sinon elle reprend au lancement suivant). Ensuite il arrête le service et l'UI, vérifie que les
     ports sont fermés (sinon une erreur dans le journal), puis se termine : le
     Job arrête ce qui reste.
 
+### Durée du démarrage
+
+Le journal donne la durée de chaque étape (`startup <étape>: <n> ms`) :
+`python` (démarrage de l'interpréteur et imports, depuis le lanceur du venv),
+`job object`, `instance lock`, `check running shell`, `check local.strem.io and
+ports`, `imports of the service`, `service and UI listening`, `/health`,
+`shell process created`, puis `total to the shell` (depuis le raccourci) et
+`shell asked for the UI` (la coquille demande la page : son WebView2 est
+prêt). La mise à jour a sa ligne `web UI update steps` : `version.json`,
+`download`, `sha256`, `attestation webui.zip`, `attestation version.json`,
+`install`.
+
+Mesures du 9 décembre 2026 (ce PC, lancement à chaud, fausse coquille de
+`tests\fake_shell.py` pour isoler la part du launcher) :
+
+| | avant | après |
+| --- | --- | --- |
+| UI à jour | 860 à 880 ms jusqu'à la coquille | 690 à 750 ms |
+| nouvelle version publiée | environ 5,2 s (4,3 s de mise à jour avant la coquille) | 730 ms, mise à jour de 4,3 s en arrière-plan |
+| premier lancement à froid (cache disque vide) | 3,0 s | non mesuré |
+
+Le reste : environ 150 ms de démarrage de Python, 350 ms d'import du
+framework web (FastAPI et pydantic surtout), 50 ms d'écoute, 50 ms de
+`/health`. La coquille officielle met ensuite le même temps qu'en lançant
+Stremio directement.
+
 ## Mise à jour de l'UI
+
+Jamais avant la coquille, sauf au tout premier lancement : la coquille s'ouvre
+sur l'UI déjà installée et vérifiée, puis la recherche, le téléchargement et
+les vérifications d'une nouvelle version tournent en arrière-plan. Une version
+installée ainsi s'applique au lancement suivant : notification Windows
+« Nouvelle version prête (…). Elle s'appliquera au prochain lancement. » La
+version servie n'est jamais supprimée pendant qu'elle sert. Vérifications
+identiques dans les deux cas.
 
 Source : la release `latest` du fork, publiée par
 `.github/workflows/autosync-release.yml` (`webui.zip`, `version.json`,

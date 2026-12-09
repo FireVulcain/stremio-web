@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Callable
 
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -26,6 +27,9 @@ from starlette.staticfiles import StaticFiles
 log = logging.getLogger("autosync.ui")
 
 BLOCKED = ("/service-worker.js", "/service-worker.js.map")
+
+# Called once, at the first request of the page (launcher: startup timing).
+first_page_hook: Callable[[], None] | None = None
 
 
 def create_ui_app(root: str, host: str, port: int) -> Starlette:
@@ -49,6 +53,10 @@ def create_ui_app(root: str, host: str, port: int) -> Starlette:
         response = await call_next(request)
         if path in ("/", "/index.html"):
             response.headers["Cache-Control"] = "no-store"
+            global first_page_hook
+            hook, first_page_hook = first_page_hook, None
+            if hook is not None:
+                hook()
         return response
 
     app.mount("/", StaticFiles(directory=root, html=True), name="ui")

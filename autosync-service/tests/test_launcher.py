@@ -148,6 +148,20 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(kept, ["3.0.0", "4.0.0"])
         self.assertEqual(uiupdate.current_version(self.webui), "4.0.0")
 
+    def test_background_update_never_removes_the_served_version(self) -> None:
+        # Launcher started on 1.0.0; 2.0.0 and 3.0.0 arrive while it is served.
+        self.run_update(FakeRelease("1.0.0"))
+        for number in (2, 3):
+            result = uiupdate.update(self.webui, "gh", fetch=FakeRelease(f"{number}.0.0").fetch,
+                                     verify=FakeRelease().verify, protect="1.0.0")
+            self.assertEqual(result.status, "updated")
+            self.assertIn("sha256", result.timings)
+            self.assertIn("attestation webui.zip", result.timings)
+        kept = sorted(path.name for path in self.webui.iterdir() if path.is_dir())
+        self.assertEqual(kept, ["1.0.0", "2.0.0", "3.0.0"])
+        self.assertEqual(uiupdate.current_version(self.webui), "3.0.0")
+        self.assertTrue((self.webui / "1.0.0" / "index.html").is_file())
+
 
 class AttestationOutputTests(unittest.TestCase):
     def test_identity_from_gh_json(self) -> None:
