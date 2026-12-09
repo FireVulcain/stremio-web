@@ -1,5 +1,6 @@
 ﻿# Update the Stremio Autosync service (code and pinned dependencies) from the
-# fork's branch. The web UI updates itself at each start; the service does not.
+# fork's branch, then the web UI (release latest, same checks as at each start),
+# so that a change of service API applies at the next start, not the one after.
 #
 #   powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\StremioAutosync\app\launcher\update-service.ps1"
 #
@@ -36,3 +37,20 @@ else {
     Write-Host "Service mis a jour : $Before -> $After ($Api)." -ForegroundColor Green
     & git -C $App log -n 15 --format='  %h %s' "$Before..$After" -- autosync-service launcher
 }
+
+# The web UI updates itself at each start, but in the background, applied at the
+# next start: after a change of API the first start would serve an incompatible UI.
+# Same update as install.ps1 (SHA-256 and attestation checked by the launcher).
+Write-Host 'Interface web (release latest, empreinte et attestation verifiees)...'
+Push-Location $ServiceDir
+try {
+    & $VenvPython -m autosync.launcher --home $InstallDir --update-ui
+    $UiExit = $LASTEXITCODE
+    # No quote in the Python code: Windows PowerShell 5.1 mangles them for native commands.
+    $Ui = (& $VenvPython -c 'import sys; from pathlib import Path; from autosync import uiupdate; from autosync.config import API_VERSION; r = uiupdate.current_root(Path(sys.argv[1])); print(r.name if r else None, uiupdate.ui_api_version(r) if r else None, API_VERSION, sep=chr(124))' (Join-Path $InstallDir 'webui')) -join ''
+} finally { Pop-Location }
+$UiVersion, $UiApi, $ServiceApi = $Ui -split '\|'
+if ($UiExit -ne 0 -or -not $UiVersion -or $UiVersion -eq 'None') { throw "Interface non installee (code $UiExit). Journal : $InstallDir\logs\service.log" }
+if ($UiApi -ne 'None' -and $UiApi -ne $ServiceApi) {
+    Write-Warning "Interface $UiVersion (API $UiApi) incompatible avec le service (API $ServiceApi) : la release n'est peut-etre pas encore publiee. Relance ce script une fois l'Action terminee. Detail : $InstallDir\logs\service.log"
+} else { Write-Host "Interface : $UiVersion (API $UiApi)." -ForegroundColor Green }

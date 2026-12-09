@@ -160,7 +160,13 @@ chaque jour sur upstream et poussée en force : le script ne fait donc pas de
 `git pull`. Il récupère la branche et y aligne `app\` (`git fetch` puis
 `git reset --hard`), en refusant s'il y a des modifications locales dans `app\`.
 Ensuite il réinstalle les dépendances épinglées
-(`autosync-service\requirements.lock`, avec leurs empreintes).
+(`autosync-service\requirements.lock`, avec leurs empreintes), puis met à jour
+l'UI comme `install.ps1` (release `latest`, empreinte et attestation vérifiées).
+Sans cette dernière étape, après un changement d'API du service, le premier
+lancement servirait l'ancienne UI, incompatible, et la nouvelle ne
+s'appliquerait qu'au lancement suivant. Si l'UI de la release attend une autre
+API que le service (Action pas encore terminée), le script le signale :
+relance-le une fois la release publiée.
 
 ## Fichiers
 

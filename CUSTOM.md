@@ -643,5 +643,6 @@ défaut, HDR vers SDR, réglage on/off, journal sans URL.
 
 ### État
 
-2026-12-09 : étape 1 validée ; étape 2 codée, tests (jest, service), build et
-service de dev ; test dans la coquille à faire.
+2026-12-09 : étape 1 validée ; étape 2 validée dans Stremio Autosync,
+publiée en 6.2.0-autosync.20261209.7. `update-service.ps1` met désormais aussi
+l'UI à jour, pour qu'un changement d'API s'applique dès le lancement suivant.
