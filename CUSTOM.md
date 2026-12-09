@@ -11,7 +11,145 @@ raccourcis D/S et [/] à ±0,1, zoom « Recadré » par défaut, et le choix
 automatique de la piste audio (jamais de doublage russe ou ukrainien). Voir
 « Chantier perso » et « Chantier perso 2 » plus bas.
 
+Chaque fonctionnalité a son interrupteur dans Paramètres > Lecteur >
+Autosync / perso, avec un « Tout désactiver » qui remet le lecteur dans l'état
+du Stremio officiel. La liste complète est dans « Fonctionnalités » plus bas,
+tenue à jour depuis le registre `src/custom/features.ts`.
+
+**Règle :** toute nouvelle fonctionnalité est ajoutée au registre avec son
+interrupteur ; désactivée, elle ne laisse aucun effet dans le lecteur, aucun
+appel au service, et le comportement d'origine de Stremio revient. La section
+« Fonctionnalités » suit le registre (le test `tests/autosyncFeatures.test.js`
+le vérifie).
+
 La branche `autosync` est rebasée chaque jour sur `upstream/development`.
+
+## Fonctionnalités
+
+Inventaire de tout ce que le fork ajoute au lecteur, dans l'ordre du registre
+`src/custom/features.ts` (même nom, description, date ; régénérer cette liste
+quand le registre change, le test `tests/autosyncFeatures.test.js` vérifie
+qu'il n'y manque rien). Chaque fonctionnalité a son interrupteur dans
+Paramètres > Lecteur > Autosync / perso, ses réglages en retrait dessous. Tout
+est activé par défaut, l'état est en `localStorage` (clé `autosyncFeatures`).
+Un changement s'applique au prochain chargement du lecteur.
+
+**Tout désactiver** remet le lecteur dans l'état du Stremio officiel : toutes
+les fonctionnalités ci-dessous sont neutralisées (aucun effet dans le lecteur,
+aucun appel au service), les interrupteurs individuels et les réglages sont
+gardés pour la remise en marche. Pour savoir en un clic si un problème vient du
+fork ou de Stremio. Le build reste celui du fork (servi par le launcher).
+
+**Journal.** Au démarrage du lecteur, l'état des interrupteurs part dans
+`service.log` (événement `features` : `all`, `on`, `off` ; une fonctionnalité
+éteinte faute d'une autre s'écrit `id<autre`) et dans la console
+(`[fork] fonctionnalités`). Avec « Journal de l'UI » désactivé, seulement la
+console.
+
+### Synchro auto (alass) (`alassSync`)
+
+Bouton du menu des sous-titres : synchronise le sous-titre choisi sur la vidéo avec le service local (ffmpeg + alass), calage progressif depuis la scène en cours.
+
+- Ajoutée le 2026-12-08.
+- Réglages : aucun.
+- Points d'accroche : `Player.js`, `SubtitlesMenu.js`.
+- Désactivée : Plus de bouton Synchro auto ni de sélecteur de mode ; avec Meilleur FR aussi désactivé, le menu des sous-titres est celui d'upstream (props intactes) et le service n'est jamais appelé.
+
+### Meilleur FR (`bestFr`)
+
+Bouton du menu des sous-titres, et lancement automatique au chargement : teste les sous-titres FR des addons et sélectionne le meilleur, déjà synchronisé.
+
+- Ajoutée le 2026-12-09.
+- Réglages : « Meilleur FR automatique », « Meilleur FR : candidats testés ».
+- Points d'accroche : `Player.js`, `SubtitlesMenu.js`.
+- Désactivée : Plus de bouton Meilleur FR, aucune recherche automatique au chargement ni après un changement de source.
+
+### Sous-titre après un changement de source (`bestAfterSwitch`)
+
+Après un changement dans le tiroir des sources : Meilleur FR relancé si un sous-titre FR était affiché, sinon proposition de resynchroniser le même sous-titre.
+
+- Ajoutée le 2026-12-09.
+- Nécessite : « Tiroir des sources ».
+- Réglages : aucun.
+- Points d'accroche : `Player.js`.
+- Désactivée : Le sous-titre de l'ancienne source n'est pas repris : la nouvelle source est un chargement ordinaire (Meilleur FR automatique compris, s'il est activé).
+
+### Tiroir des sources (`sources`)
+
+Bouton Sources de la barre du lecteur : change de source sans quitter la lecture, à la même position, avec la même vitesse, le même zoom et le même sous-titre.
+
+- Ajoutée le 2026-12-09.
+- Réglages : aucun.
+- Points d'accroche : `Player.js`, `ControlBar.js`.
+- Désactivée : Plus de bouton Sources, rien n'est chargé, la position de départ et les erreurs du lecteur sont celles d'upstream.
+
+### Miniatures de la barre de lecture (`thumbs`)
+
+Aperçu de l'image au survol de la barre, lu à la demande par le service local pour les fichiers indexés (Matroska avec sommaire, MP4).
+
+- Ajoutée le 2026-12-09.
+- Réglages : « Miniatures : arrêt du curseur », « Miniatures : grille », « Miniatures : requêtes par vidéo », « Miniatures : torrents ».
+- Points d'accroche : `Player.js`, `ControlBar.js`, `SeekBar.js`.
+- Désactivée : L'infobulle de la barre montre le temps seul, aucun index préchargé, aucun appel au service.
+
+### Piste audio automatique (`audioAuto`)
+
+À chaque vidéo, choisit la piste audio : langue préférée, sinon celle de Stremio, jamais une langue exclue (doublage russe ou ukrainien).
+
+- Ajoutée le 2026-12-08.
+- Réglages : « Langues exclues », « Langues préférées », « Marqueurs de doublage russe ».
+- Points d'accroche : `Player.js`.
+- Désactivée : Aucune écoute des pistes : le choix de Stremio (piste gardée, langue audio des réglages) reste.
+
+### Vitesse comme mpv (`speed`)
+
+Menu vitesse au pas de 0,1 (0,5 à 3) ; chaque vidéo démarre à la vitesse de mpv.conf, sans reprendre celle de la vidéo précédente.
+
+- Ajoutée le 2026-12-08.
+- Réglages : « Vitesse au démarrage ».
+- Points d'accroche : `Player.js`.
+- Désactivée : Menu vitesse d'upstream ; la vitesse est gardée dans l'état du flux et réappliquée au chargement, comme dans Stremio ; l'UI lit la vitesse de ShellVideo.
+
+### Raccourcis du lecteur (`shortcuts`)
+
+S et D (aussi [ et ]) : vitesse -0,1 / +0,1 avec indicateur ; menu des sous-titres sur J, maintien des détails sur Maj+D.
+
+- Ajoutée le 2026-12-08.
+- Réglages : aucun.
+- Points d'accroche : `Player.js`, `Shortcuts.tsx`.
+- Désactivée : Raccourcis d'upstream : S ouvre les sous-titres, D maintient les détails, [ et ] changent la vitesse de 0,25 ; pas d'indicateur du fork.
+
+### Zoom par défaut (`zoomDefault`)
+
+Chaque vidéo sans zoom choisi à la main (touche V) démarre au zoom réglé ici, Recadré par défaut (panscan 1.0 de mpv).
+
+- Ajoutée le 2026-12-08.
+- Réglages : « Zoom par défaut ».
+- Points d'accroche : `Player.js`.
+- Désactivée : Aucun zoom envoyé au chargement : celui de Stremio (touche V, état du flux).
+
+### Journal de l'UI (`uiLog`)
+
+Envoie les événements du fork (synchro, Meilleur FR, audio, sources, miniatures, interrupteurs) au service local, qui les écrit dans service.log. Jamais d'URL.
+
+- Ajoutée le 2026-12-08.
+- Réglages : aucun.
+- Points d'accroche : aucun (code du fork seulement).
+- Désactivée : Rien n'est envoyé au service, pas même l'état des interrupteurs (il reste dans la console).
+
+### Hors registre
+
+Pas d'interrupteur : ce n'est pas le lecteur, et « Tout désactiver » ne les
+arrête pas.
+
+- **Service local** (`autosync-service/`) : synchro, Meilleur FR, miniatures.
+  Sans fonctionnalité qui l'appelle, il tourne sans rien recevoir.
+- **Launcher Windows** : sert l'UI du fork sur `http://local.strem.io/` et
+  ouvre la coquille officielle, vérifie le fichier hosts, met l'UI à jour
+  (empreinte et attestation), propose de couper le lancement de Stremio
+  officiel au démarrage de Windows.
+- **Action quotidienne** : rebase sur upstream, build, release `latest`.
+- Le groupe « Autosync / perso » lui-même, pour pouvoir tout rallumer.
 
 ## Fichiers propres au fork
 
@@ -21,6 +159,8 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 - `tests/autosyncBest.test.js` : Meilleur FR, choix et ordre des candidats FR, déclenchement automatique (voir `bestFr.ts`).
 - `tests/autosyncSources.test.js` : tiroir des sources, repérage des sources, marqueurs Real-Debrid, titre sans URL, changement de source en cours, sous-titre équivalent (voir `sourceSwitch.ts`).
 - `tests/autosyncThumbs.test.js` : miniatures de la barre de lecture, grille, mémoire de la page, torrents, quand demander une miniature, réglages (voir `thumbLogic.ts`).
+- `tests/autosyncFeatures.test.js` : registre et interrupteurs. Pour chaque fonctionnalité, une fois désactivée, le comportement d'origine (menu des sous-titres intact, aucun appel au service, menu vitesse et raccourcis d'upstream...) ; « Tout désactiver » ; section « Fonctionnalités » de ce fichier alignée sur le registre.
+- `tests/forkTsLoader.js` : chargement des modules TypeScript de `src/custom` dans jest (imports relatifs, un état des interrupteurs par chargeur) et un substitut minimal des hooks React, sans DOM.
 - `tests/autosyncUiLog.test.js` : journal des événements de l'UI (voir `uiLog.ts`).
 - `tests/autosyncPerso.test.js` : vitesse (pas, bornes, arrondi, format, raccourcis du menu, vitesse de départ), réglages perso et choix de la piste audio, dont une piste russe étiquetée « und » au titre en cyrillique (voir `src/custom/perso/`).
 - `autosync-service/` : service Python local (ffmpeg + alass). Voir son README.
@@ -30,13 +170,15 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 - `launcher/` : installation (`install.ps1`, dans `%LOCALAPPDATA%\StremioAutosync`),
   mise à jour du service (`update-service.ps1`), désinstallation
   (`uninstall.ps1`). Voir `launcher/README.md`.
+- `src/custom/features.ts` : registre des fonctionnalités (id, nom, description d'une ligne, date d'ajout, dépendances, réglages, points d'accroche), état des interrupteurs (`localStorage`, clé `autosyncFeatures` : `allOff` et la liste des désactivées, tout activé par défaut), `isFeatureEnabled`, résumé pour le journal, et les raccourcis du fork (`forkShortcuts`). Sans import : testé seul.
+- `src/custom/useFeatures.ts` : les interrupteurs en React (`useFeatureState`, à jour quand un interrupteur change), les raccourcis (`useForkShortcuts`) et l'état des interrupteurs au démarrage du lecteur (`useFeatureLog`, événement `features`).
 - `src/custom/autosync/` : UI et client web.
   - `useAlassSync.ts` : hook qui enveloppe les props du menu sous-titres et ajoute `alassSync`. Il envoie la position de lecture au service (au départ, à chaque saut, toutes les 15 s) et applique les résultats intermédiaires du calage progressif (« partiel N ») si le final n'est pas prêt après `interimDelayMs` (3 s), et masque dans le menu les entrées « synchro auto » remplacées par une plus récente (une par sous-titre d'origine). Il enveloppe aussi `onExtraSubtitlesTrackSelected` et `onSubtitlesTrackSelected` pour repérer les choix faits à la main dans le menu : seuls ceux-là empêchent la sélection du résultat.
   - `bestFr.ts` : Meilleur FR sans React : quelles pistes des addons sont des candidats FR et dans quel ordre (OpenSubtitles d'abord, puis l'ordre du menu ; jamais nos pistes, un fichier glissé ou une piste intégrée), et quand la recherche automatique peut partir (liste stable depuis 4 s, 20 s au plus). Voir « Chantier Meilleur FR ».
   - `syncSession.ts` : la logique, sans React, de ce qui est ajouté, sélectionné et listé (le final remplace toujours le partiel, un partiel arrivé après la fin du job est ignoré). Testée par `tests/autosyncSession.test.js` (le test transpile le TypeScript avec le `typescript` du projet, sans config jest).
   - `AlassSync.tsx`, `AlassSync.less` : bouton « Meilleur FR » (plein, sur sa ligne), puis bouton "Synchro auto (alass)" et sélecteur de mode.
   - `client.ts` : appels au service (`/health` avec contrôle de `apiVersion`, `/sync`, `/jobs`, `/jobs/<id>/position`, `/best`, `/ui-log`), lecture du sous-titre candidat.
-  - `uiLog.ts` : journal des événements de synchro de l'UI (clic, partiel reçu/appliqué/ignoré, final reçu/appliqué/non sélectionné, piste sélectionnée, choix manuel, saut pendant le calcul, erreur, annulation), avec l'id du job et l'heure, plus l'événement perso `audio-selected` (piste audio choisie), ceux de Meilleur FR (`best-start`, `best-skipped`, `best-candidate`, `best-chosen`, `best-error`) ceux du tiroir des sources (`sources-open`, `source-chosen`, `source-loaded`, `source-failed`, `source-subtitles`) et ceux des miniatures (`thumbs-index`, `thumb-requested`, `thumb-cache`, `thumb-extracted`, `thumb-cancelled`, `thumb-paused`, `thumb-refused`, `thumb-budget`, `thumb-unavailable`). Envoyé par lots (500 ms ou 20 événements) à `POST /ui-log`, que le service écrit dans `service.log`. Jamais d'URL ni de texte de sous-titre : des types, des nombres et nos propres messages, URL masquées. Un échec d'envoi est ignoré.
+  - `uiLog.ts` : journal des événements de synchro de l'UI (clic, partiel reçu/appliqué/ignoré, final reçu/appliqué/non sélectionné, piste sélectionnée, choix manuel, saut pendant le calcul, erreur, annulation), avec l'id du job et l'heure, plus l'événement perso `audio-selected` (piste audio choisie), ceux de Meilleur FR (`best-start`, `best-skipped`, `best-candidate`, `best-chosen`, `best-error`) ceux du tiroir des sources (`sources-open`, `source-chosen`, `source-loaded`, `source-failed`, `source-subtitles`) ceux des miniatures (`thumbs-index`, `thumb-requested`, `thumb-cache`, `thumb-extracted`, `thumb-cancelled`, `thumb-paused`, `thumb-refused`, `thumb-budget`, `thumb-unavailable`) et l'état des interrupteurs au démarrage du lecteur (`features`). Rien n'est envoyé quand la fonctionnalité « Journal de l'UI » est désactivée. Envoyé par lots (500 ms ou 20 événements) à `POST /ui-log`, que le service écrit dans `service.log`. Jamais d'URL ni de texte de sous-titre : des types, des nombres et nos propres messages, URL masquées. Un échec d'envoi est ignoré.
   - `srtTiming.ts` : compare les horodatages de chaque nouveau résultat à ceux du dernier appliqué (pas de rechargement s'ils sont identiques à 50 ms près).
   - `resolveVideo.ts` : recalcule l'URL réellement lue par le player (stremio-video ne l'expose pas).
   - `settings.ts` : URL du service, mode, `interimDelayMs`, `bestAuto` (Meilleur FR au chargement, oui) et `bestMax` (candidats testés, 5, 10 au plus), dans `localStorage` (clé `autosyncAlass`).
@@ -55,8 +197,9 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
   - `usePersoSpeedKeys.ts` : raccourci `persoSpeed` (S et [ = -0,1, D et ] = +0,1) et état de l'indicateur (2 s).
   - `SpeedOsd.tsx`, `SpeedOsd.less` : indicateur « Vitesse 1,5x ».
   - `SpeedMenu.tsx`, `SpeedMenu.less` : menu vitesse, mêmes props que celui d'upstream. De haut en bas : la vitesse entre deux boutons − et + (±0,1, dans le style du `Stepper` du menu sous-titres), le curseur (0,5 à 3, pas de 0,1), une ligne 1x, 1,25x, 1,5x, 2x et « Défaut 1,4x » (vitesse de départ relevée, mise en avant quand elle est active, absente tant qu'elle n'est pas connue).
-  - `settings.ts` : zoom par défaut (`contain`, `cover`, `fill` ; `cover` par défaut), miniatures (activées, 300 ms, grille de 20 s, 300 requêtes par vidéo, torrents non) et règles audio (choix automatique, langues exclues, langues préférées, marqueurs de doublage russe) dans `localStorage` (clé `autosyncPerso`).
-  - `PersoSettings.tsx`, `PersoSettings.less` : groupe « Autosync / perso » de Paramètres > Lecteur (zoom par défaut, vitesse de départ relevée, Meilleur FR automatique et nombre de candidats, piste audio automatique et ses trois listes, miniatures et leurs quatre réglages).
+  - `settings.ts` : zoom par défaut (`contain`, `cover`, `fill` ; `cover` par défaut), miniatures (300 ms, grille de 20 s, 300 requêtes par vidéo, torrents non) et règles audio (langues exclues, langues préférées, marqueurs de doublage russe) dans `localStorage` (clé `autosyncPerso`). Les anciens interrupteurs `thumbsEnabled` et `audioAuto` sont repris une fois par le registre, puis ignorés.
+  - `PersoSettings.tsx`, `PersoSettings.less` : groupe « Autosync / perso » de Paramètres > Lecteur : « Tout désactiver », puis chaque fonctionnalité du registre (nom, description, interrupteur) avec ses réglages en retrait dessous (grisés si elle ne tourne pas) : Meilleur FR automatique et nombre de candidats, les quatre réglages des miniatures, les trois listes de la piste audio, la vitesse de départ relevée, le zoom par défaut.
+  - `SpeedMenu.tsx` rend le menu d'upstream quand « Vitesse comme mpv » est désactivée.
   - `audioSelect.ts` : choix de la piste audio, sans React (voir « Chantier perso 2 »).
   - `usePersoAudio.ts` : applique ce choix à chaque chargement, une fois, après celui de Stremio.
   - `persoLog.ts` : le journal de l'UI (`uiLog.ts`) pour les événements perso.
@@ -64,8 +207,9 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 ## Points d'accroche dans les fichiers d'upstream
 
 Liste courte, à tenir à jour : ces lignes sont les seules sources possibles de
-conflit au rebase. Chacune porte le commentaire `fork: alass sync, see CUSTOM.md`
-ou `fork: perso, see CUSTOM.md` (sauf `shortcuts.json`, où le JSON n'en permet pas).
+conflit au rebase. Chacune porte un commentaire `fork: ..., see CUSTOM.md`.
+`shortcuts.json` est celui d'upstream : les raccourcis du fork sont appliqués au
+chargement (voir `Shortcuts.tsx`).
 
 ### `src/routes/Player/Player.js` : synchro alass (3 lignes)
 
@@ -88,9 +232,11 @@ Les deux `{...subtitlesMenuProps}` existants (panneau et bottom sheet) ne change
 3b. Juste après : `usePersoAudio(video, settings);` (`settings` = `useSettings()`,
    déclaré plus haut).
 4. Dans `onPlaybackSpeedChanged`, la ligne `streamStateChanged({ playbackSpeed: speed });`
-   est remplacée par un commentaire : la vitesse n'est plus gardée dans l'état du flux.
-5. L'effet qui appliquait `player.streamState?.playbackSpeed` au chargement
-   (8 lignes, juste après celui de `setMediaTitle`) est remplacé par un commentaire.
+   devient `if (!isFeatureEnabled('speed')) streamStateChanged({ playbackSpeed: speed });` :
+   la vitesse n'est gardée dans l'état du flux que si « Vitesse comme mpv » est désactivée.
+5. L'effet qui applique `player.streamState?.playbackSpeed` au chargement (juste
+   après celui de `setMediaTitle`) reçoit en tête
+   `if (isFeatureEnabled('speed')) return;` (usePersoVideo pose alors la vitesse de `mpv.conf`).
 6. Juste après `useShortcut('speed', ...)` :
    `const persoSpeedOsd = usePersoSpeedKeys(video, !menusOpen);`
 7. `<Indicator ... disabled={subtitlesMenuOpen || speedMenuOpen || persoSpeedOsd.shown} />`
@@ -118,9 +264,18 @@ Commentaire `fork: sources drawer, see CUSTOM.md`.
 7. `onContainerMouseDown` : `if (!event.nativeEvent.sourcesClosePrevented) { closeSources(); }`.
 8. `video.load(...)` : `time: sources.resumeTime(<l'expression d'upstream>)` (la
    position de l'ancienne source pendant un changement, sinon celle d'upstream).
-9. `<ControlBar ... onToggleSources={isEpg ? undefined : toggleSources} />`, et juste
+9. `<ControlBar ... onToggleSources={isEpg || !sources.available ? undefined : toggleSources} />`, et juste
    avant la `Transition` du menu sous-titres :
    `<SourcesLayer {...sources.layer} drawerClassName={...side-drawer-layer} promptClassName={...menu-layer} />`
+
+### `src/routes/Player/Player.js` : interrupteurs (2 lignes)
+
+Commentaire `fork: feature switches, see CUSTOM.md`.
+
+1. Import, après celui du perso :
+   `const { isFeatureEnabled, useFeatureLog } = require('stremio/custom/useFeatures');`
+   (`isFeatureEnabled` sert aux points 4 et 5 du perso).
+2. Juste avant `usePersoVideo(...)` : `useFeatureLog();`
 
 ### `src/routes/Player/ControlBar/ControlBar.js` : tiroir des sources (4 changements)
 
@@ -160,17 +315,23 @@ Commentaire `fork: seek-bar thumbnails, see CUSTOM.md`.
 1. Import : `import { PersoSettings } from 'stremio/custom/perso';`
 2. Dernier enfant du `React.Fragment`, après le groupe « Avancé » : `<PersoSettings />`
 
-### `src/common/Shortcuts/shortcuts.json` (4 changements)
+### `src/common/Shortcuts/Shortcuts.tsx` (5 lignes)
 
-1. `subtitlesMenu` : `[["J"]]` (au lieu de `[["S"]]`).
-2. `statisticsMenu` (maintien « détails ») : `[["Shift", "D"]]` (au lieu de `[["D"]]`).
-   Le relâchement dans `onKeyUp` de Player.js teste toujours `KeyD`/`D` : rien à changer.
-3. Entrée `speed` d'upstream (`[` et `]`, ±0,25) supprimée : son
-   `useShortcut('speed', ...)` reste dans Player.js mais ne se déclenche plus.
-4. À sa place, `persoSpeed`, libellé `Vitesse -0,1 / +0,1`,
-   `[["S"], ["D"], ["["], ["]"]]` (l'ordre compte : combo pair = plus lent).
+Commentaire `fork: shortcuts, see CUSTOM.md`. `shortcuts.json` reste celui
+d'upstream ; la fonctionnalité « Raccourcis du lecteur » le modifie au
+chargement (`forkShortcuts` dans `src/custom/features.ts`) : `speed` d'upstream
+(`[` et `]`, ±0,25) devient `persoSpeed` (`Vitesse -0,1 / +0,1`,
+`[["S"], ["D"], ["["], ["]"]]`, l'ordre compte : combo pair = plus lent),
+`subtitlesMenu` passe de S à J, `statisticsMenu` (maintien « détails ») de D à
+Maj+D. Le relâchement dans `onKeyUp` de Player.js teste toujours `KeyD`/`D` :
+rien à changer. Désactivée : les raccourcis d'upstream, à l'identique.
 
-`infoMenu` reste sur I.
+1. Import : `import { useForkShortcuts } from 'stremio/custom/useFeatures';`
+2. La constante de module `SHORTCUTS` est supprimée ; dans `ShortcutsProvider` :
+   `const grouped = useForkShortcuts(shortcuts);`
+3. puis `const SHORTCUTS = useMemo(() => grouped.map(({ shortcuts }) => shortcuts).flat(), [grouped]);`
+4. `onKeyDown` : `SHORTCUTS` dans ses dépendances.
+5. `value` : `({ grouped, on, off })`, avec `grouped` dans ses dépendances.
 
 ### `src/routes/Player/SubtitlesMenu/SubtitlesMenu.js` (4 lignes)
 
@@ -189,7 +350,8 @@ Réappliquer les lignes ci-dessus à la main. Si upstream renomme `useSubtitles`
 `src/custom/autosync/useAlassSync.ts`.
 
 Pour le perso : si upstream change les props de `SpeedMenu`, l'`Indicator`, le
-nom d'un raccourci (`speed`, `subtitlesMenu`, `statisticsMenu`) ou les
+nom d'un raccourci (`speed`, `subtitlesMenu`, `statisticsMenu`, voir
+`forkShortcuts`), la structure de `Shortcuts.tsx` ou les
 événements de la coquille (`mpv-prop-change`, `mpv-event-video-ready`),
 adapter `src/custom/perso/`. Si upstream supprime de lui-même l'effet qui
 applique `playbackSpeed`, le point 5 disparaît. Si upstream change `useAudio.ts`
@@ -620,9 +782,10 @@ défaut, HDR vers SDR, réglage on/off, journal sans URL.
   absent ou incompatible) : l'infobulle montre le temps seul, comme avant.
   Budget atteint ou pause après un refus : seules les miniatures déjà vues
   s'affichent.
-- **Réglages** (Paramètres > Lecteur > Autosync / perso) : miniatures oui/non,
-  arrêt du curseur (300 ms), grille (20 s), requêtes par vidéo (300), torrents
-  (non). Pris en compte à la vidéo suivante.
+- **Réglages** (Paramètres > Lecteur > Autosync / perso) : l'interrupteur
+  « Miniatures de la barre de lecture » (registre), puis arrêt du curseur
+  (300 ms), grille (20 s), requêtes par vidéo (300), torrents (non). Pris en
+  compte à la vidéo suivante.
 - **Journal.** `thumbs-index` (format, images clés, cache ou requêtes, octets,
   durée), `thumb-requested`, `thumb-cache` (page ou disque),
   `thumb-extracted` (requêtes, octets, durée), `thumb-cancelled` (curseur
@@ -646,3 +809,61 @@ défaut, HDR vers SDR, réglage on/off, journal sans URL.
 2026-12-09 : étape 1 validée ; étape 2 validée dans Stremio Autosync,
 publiée en 6.2.0-autosync.20261209.7. `update-service.ps1` met désormais aussi
 l'UI à jour, pour qu'un changement d'API s'applique dès le lancement suivant.
+
+## Chantier interrupteurs (décembre 2026)
+
+### Demandé
+
+Un interrupteur par fonctionnalité dans Paramètres > Lecteur > Autosync /
+perso : isoler un problème en un clic et garder un inventaire lisible. Un
+registre unique (id, nom, description, date, réglages) d'où tout le code du
+fork lit ses interrupteurs. Désactiver = neutraliser complètement (aucun effet,
+aucun appel au service, comportement d'origine). « Tout désactiver ». Liste avec
+nom, description et interrupteur, réglages regroupés dessous, tout activé par
+défaut, stockage local. Section « Fonctionnalités » ici, tenue depuis le
+registre, et règle pour la suite. État des interrupteurs dans le journal au
+démarrage du lecteur. Un test par fonctionnalité désactivée, plus « Tout
+désactiver ».
+
+### Comment
+
+- **Registre** `src/custom/features.ts`, sans import ; React par
+  `src/custom/useFeatures.ts` (`useSyncExternalStore`).
+- **Chaque hook du fork reste appelé** (règles des hooks) mais ne fait rien
+  quand sa fonctionnalité est éteinte : `useAlassSync` renvoie les props du
+  menu telles quelles (même objet) si synchro et Meilleur FR sont éteints,
+  `useSources` n'offre plus de bouton (`available`), `useSeekThumbnails`
+  renvoie `null`, `usePersoVideo` renvoie la vidéo telle quelle et n'écoute
+  rien si vitesse, zoom et sources sont éteints, `usePersoAudio` et
+  `usePersoSpeedKeys` n'écoutent rien, `SpeedMenu` rend celui d'upstream,
+  `UiLog` ne met rien en file.
+- **Raccourcis.** `shortcuts.json` revient à celui d'upstream (un point
+  d'accroche de moins au rebase) ; la fonctionnalité le modifie au chargement
+  dans `ShortcutsProvider`, donc aussi dans la liste des raccourcis de
+  Paramètres.
+- **Vitesse.** Désactivée, les deux lignes d'upstream de Player.js reviennent
+  (vitesse gardée dans l'état du flux, réappliquée au chargement).
+- **Dépendance.** « Sous-titre après un changement de source » nécessite le
+  tiroir des sources ; sa branche FR agit seulement avec Meilleur FR, sa
+  branche « Resynchroniser » seulement avec la synchro.
+- **Reprise des anciens réglages.** `thumbsEnabled` et `audioAuto` (perso)
+  deviennent les interrupteurs « Miniatures » et « Piste audio
+  automatique », une fois, au premier chargement du registre.
+- **Tests.** `tests/forkTsLoader.js` charge les modules du fork avec un
+  substitut des hooks React ; `tests/autosyncFeatures.test.js` vérifie, pour
+  chaque fonctionnalité éteinte, le comportement d'origine (aucun `fetch`,
+  aucune écoute de la coquille, props et raccourcis d'upstream à l'identique),
+  puis « Tout désactiver ». Un contrôle à la main avec tout activé a confirmé
+  que les mêmes scénarios appellent bien le service et écoutent la coquille.
+
+### Limites connues
+
+- Un changement d'interrupteur s'applique au prochain chargement du lecteur
+  (il vit sur une autre page que les Paramètres).
+- L'événement `features` n'est écrit dans `service.log` qu'avec un service
+  qui le connaît (`update-service.ps1`) ; un ancien service l'ignore.
+
+### État
+
+2026-12-09 : codé, tests (jest), build et service de dev ; test dans la
+coquille à faire.

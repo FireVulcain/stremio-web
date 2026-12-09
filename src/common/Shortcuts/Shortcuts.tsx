@@ -1,8 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef } from 'react';
 import { PRIMARY_MODIFIER, getKeyboardShortcutKey, getKeyboardShortcutKeys } from './keyboard';
 import shortcuts from './shortcuts.json';
-
-const SHORTCUTS = shortcuts.map(({ shortcuts }) => shortcuts).flat();
+import { useForkShortcuts } from 'stremio/custom/useFeatures'; // fork: shortcuts, see CUSTOM.md
 
 export type ShortcutName = string;
 export type ShortcutListener = (combo: number, key: string, repeat: boolean) => void;
@@ -38,6 +37,8 @@ const isInputFocused = () => {
 const ShortcutsProvider = ({ children, onShortcut }: Props) => {
     const listeners = useRef<Map<ShortcutName, Set<ShortcutListener>>>(new Map());
     const lastRepeatTime = useRef<Map<string, number>>(new Map());
+    const grouped = useForkShortcuts(shortcuts); // fork: shortcuts, see CUSTOM.md
+    const SHORTCUTS = useMemo(() => grouped.map(({ shortcuts }) => shortcuts).flat(), [grouped]); // fork: shortcuts, see CUSTOM.md
 
     const onKeyDown = useCallback((event: KeyboardEvent) => {
         const { ctrlKey, shiftKey, altKey, metaKey, key, repeat } = event;
@@ -77,7 +78,7 @@ const ShortcutsProvider = ({ children, onShortcut }: Props) => {
                 onShortcut(name as ShortcutName, combo, key);
             }
         }));
-    }, [onShortcut]);
+    }, [onShortcut, SHORTCUTS]); // fork: SHORTCUTS, see CUSTOM.md
 
     const on = useCallback((name: ShortcutName, listener: ShortcutListener) => {
         !listeners.current.has(name) && listeners.current.set(name, new Set());
@@ -88,7 +89,7 @@ const ShortcutsProvider = ({ children, onShortcut }: Props) => {
         listeners.current.get(name)?.delete(listener);
     }, []);
 
-    const value = useMemo(() => ({ grouped: shortcuts, on, off }), [on, off]);
+    const value = useMemo(() => ({ grouped, on, off }), [grouped, on, off]); // fork: shortcuts, see CUSTOM.md
 
     useEffect(() => {
         document.addEventListener('keydown', onKeyDown);

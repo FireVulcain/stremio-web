@@ -126,8 +126,9 @@ describe('perso settings', () => {
 
 describe('perso audio settings', () => {
     it('blacklists rus and ukr by default, with no preference', () => {
+        // The pick itself on or off is the feature "audioAuto" (autosyncFeatures.test.js).
         const loaded = settings.loadSettings(memoryStorage());
-        expect(loaded.audioAuto).toBe(true);
+        expect(loaded).not.toHaveProperty('audioAuto');
         expect(loaded.audioBlacklist).toEqual(['rus', 'ukr']);
         expect(loaded.audioPreferred).toEqual([]);
         expect(loaded.audioMarkers).toContain('MVO');
@@ -136,11 +137,10 @@ describe('perso audio settings', () => {
     it('keeps saved lists and the zoom together', () => {
         const storage = memoryStorage();
         settings.saveVideoScale('fill', storage);
-        settings.saveSettings({ audioPreferred: ['fre', 'eng'], audioAuto: false }, storage);
+        settings.saveSettings({ audioPreferred: ['fre', 'eng'] }, storage);
         const loaded = settings.loadSettings(storage);
         expect(loaded.videoScale).toBe('fill');
         expect(loaded.audioPreferred).toEqual(['fre', 'eng']);
-        expect(loaded.audioAuto).toBe(false);
     });
 
     it('parses a typed list', () => {

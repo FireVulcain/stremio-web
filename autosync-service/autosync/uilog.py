@@ -56,6 +56,7 @@ EVENTS = frozenset({
     "thumb-refused",       # the server refused or cut: pause, retry delay
     "thumb-budget",        # request budget of the video reached: cached thumbnails only
     "thumb-unavailable",   # no thumbnail for this video: no index, torrent, service...
+    "features",            # fork feature switches when the player starts: all, on, off
 })
 
 JOB_ID = re.compile(r"^[0-9a-f]{8,32}$")

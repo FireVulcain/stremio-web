@@ -1,13 +1,16 @@
 // Fork addition: D/S and [/] step the speed by 0.1, with an indicator. See CUSTOM.md.
 //
-// Shortcut `persoSpeed` in shortcuts.json: even combos slow down (S, [), odd
-// ones speed up (D, ]). It replaces upstream's `speed` ([ and ], 0.25 steps),
-// removed from shortcuts.json. The provider already ignores keys typed in a
-// text field.
+// Shortcut `persoSpeed`, added by forkShortcuts (src/custom/features.ts) in
+// place of upstream's `speed` ([ and ], 0.25 steps): even combos slow down
+// (S, [), odd ones speed up (D, ]). The provider already ignores keys typed in
+// a text field. Feature "shortcuts" off: the shortcut does not exist, nothing
+// is listened to and the indicator never shows.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useShortcut } from 'stremio/common';
 import { stepSpeed } from './speed';
+import { isFeatureEnabled, PERSO_SPEED_SHORTCUT } from '../features';
+import { useFeatureState } from '../useFeatures';
 
 type VideoLike = {
     state: { playbackSpeed: number | null },
@@ -21,6 +24,7 @@ export const OSD_DURATION_MS = 2000;
 const PENDING_MS = 400;
 
 const usePersoSpeedKeys = (video: VideoLike, enabled: boolean) => {
+    const featureOn = isFeatureEnabled('shortcuts', useFeatureState());
     const [osdSpeed, setOsdSpeed] = useState<number | null>(null);
     const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const pending = useRef<{ speed: number, at: number } | null>(null);
@@ -34,6 +38,7 @@ const usePersoSpeedKeys = (video: VideoLike, enabled: boolean) => {
     const { setPlaybackSpeed } = video;
 
     useEffect(() => {
+        if (!featureOn) return undefined;
         const disarm = () => {
             armed.current = null;
         };
@@ -43,7 +48,7 @@ const usePersoSpeedKeys = (video: VideoLike, enabled: boolean) => {
             window.removeEventListener('keyup', disarm);
             window.removeEventListener('blur', disarm);
         };
-    }, []);
+    }, [featureOn]);
 
     useEffect(() => () => {
         timer.current && clearTimeout(timer.current);
@@ -65,11 +70,11 @@ const usePersoSpeedKeys = (video: VideoLike, enabled: boolean) => {
         timer.current = setTimeout(() => setOsdSpeed(null), OSD_DURATION_MS);
     }, [realSpeed, setPlaybackSpeed]);
 
-    useShortcut('persoSpeed', onShortcut, enabled);
+    useShortcut(PERSO_SPEED_SHORTCUT, onShortcut, enabled && featureOn);
 
     return {
-        shown: osdSpeed !== null,
-        speed: osdSpeed,
+        shown: featureOn && osdSpeed !== null,
+        speed: featureOn ? osdSpeed : null,
     };
 };
 

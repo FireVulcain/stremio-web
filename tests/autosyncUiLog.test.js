@@ -3,17 +3,12 @@
 // The module is TypeScript: it is transpiled here with the project's own
 // `typescript`, so jest needs no extra transform.
 
-const fs = require('fs');
-const path = require('path');
-const ts = require('typescript');
+// It reads the "uiLog" switch from src/custom/features.ts (all on here).
+const { createLoader } = require('./forkTsLoader');
 
-const file = path.join(__dirname, '..', 'src', 'custom', 'autosync', 'uiLog.ts');
-const { outputText } = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2019 },
-});
-const uiLog = { exports: {} };
-new Function('exports', 'require', 'module', outputText)(uiLog.exports, require, uiLog);
-const { cleanDetails, UiLog } = uiLog.exports;
+const loader = createLoader();
+loader.load('src/custom/features.ts').resetFeatureState({ allOff: false, off: [] });
+const { cleanDetails, UiLog } = loader.load('src/custom/autosync/uiLog.ts');
 
 describe('autosync: UI log', () => {
     beforeEach(() => jest.useFakeTimers());

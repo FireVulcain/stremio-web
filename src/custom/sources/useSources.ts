@@ -11,6 +11,9 @@
 //   episode page), so the library item, "Continue watching" and progress stay
 //   on the same video. switchStore carries the position, speed, zoom and
 //   subtitle to the new player.
+// - Feature "sources" (src/custom/features.ts) off: no Sources button
+//   (`available` false), nothing loaded, the load time and errors of the
+//   player left as they are.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
@@ -23,6 +26,8 @@ import { loadSettings } from '../autosync/settings';
 import { UiLog } from '../autosync/uiLog';
 import type { AlassSyncProps, SwitchPrompt } from '../autosync/useAlassSync';
 import { debridStatus, sameStream, streamKey, streamTitle, switchStore } from './sourceSwitch';
+import { isFeatureEnabled } from '../features';
+import { useFeatureState } from '../useFeatures';
 
 type StreamGroups = ReturnType<typeof useStreamsByAddon>;
 
@@ -70,6 +75,9 @@ const useSources = ({ open, close, player, video, urlParams, alass, streamStateC
     const core = useCore();
     const navigate = useNavigate();
     const toast = useToast();
+    const enabled = isFeatureEnabled('sources', useFeatureState());
+    const enabledRef = useRef(enabled);
+    enabledRef.current = enabled;
     const [uiLog] = useState(() => {
         const settings = loadSettings();
         return new UiLog((events) => sendUiEvents(settings.serviceUrl, events));
@@ -87,8 +95,8 @@ const useSources = ({ open, close, player, video, urlParams, alass, streamStateC
         setDetails(null);
     }, [videoKey]);
     useEffect(() => {
-        if (open) setWanted(true);
-    }, [open, videoKey]);
+        if (open && enabled) setWanted(true);
+    }, [open, enabled, videoKey]);
 
     useEffect(() => {
         if (!wanted || typeof type !== 'string' || typeof id !== 'string' || typeof videoId !== 'string') return undefined;
@@ -225,6 +233,7 @@ const useSources = ({ open, close, player, video, urlParams, alass, streamStateC
 
     // Load time of the new source: the position of the old one.
     const resumeTime = useCallback((fallback: number) => {
+        if (!enabledRef.current) return fallback;
         const change = switchStore.pendingFor(latest.current.player.selected?.stream, Date.now());
         return change?.resumeMs ?? fallback;
     }, []);
@@ -232,6 +241,7 @@ const useSources = ({ open, close, player, video, urlParams, alass, streamStateC
     // A failure of the new source: a clear toast, the drawer stays there to
     // pick another one. Never an automatic switch.
     const noteError = useCallback((error: PlayerError) => {
+        if (!enabledRef.current) return;
         const change = switchStore.pendingFor(latest.current.player.selected?.stream, Date.now());
         if (change === null) return;
         uiLog.run().log('source-failed', { title: change.title, code: error?.code, critical: error?.critical === true });
@@ -246,7 +256,7 @@ const useSources = ({ open, close, player, video, urlParams, alass, streamStateC
     }, [toast, uiLog]);
 
     const layer = useMemo<SourcesLayerProps>(() => ({
-        open,
+        open: open && enabled,
         groups,
         loadingCount,
         total,
@@ -255,9 +265,9 @@ const useSources = ({ open, close, player, video, urlParams, alass, streamStateC
         onSelect,
         onClose: close,
         prompt: alass?.prompt ?? null,
-    }), [open, groups, loadingCount, total, details, current, onSelect, close, alass?.prompt]);
+    }), [open, enabled, groups, loadingCount, total, details, current, onSelect, close, alass?.prompt]);
 
-    return { resumeTime, noteError, layer };
+    return { available: enabled, resumeTime, noteError, layer };
 };
 
 export default useSources;

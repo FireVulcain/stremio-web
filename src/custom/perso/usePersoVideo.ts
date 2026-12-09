@@ -23,12 +23,19 @@
 // and zoom in the same batch, so what is sent here arrives after them.
 //
 // Everything else of the video object is passed through unchanged.
+//
+// Features (src/custom/features.ts): "speed" (mpv's speed in the UI, the
+// mpv.conf speed at each load), "zoomDefault" (the default zoom at each load)
+// and "sources" (speed and zoom carried over a change of source). All three
+// off: no listener, the video object is returned as it is.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePlatform } from 'stremio/common';
 import { captureDefaultSpeed, isValidSpeed, readDefaultSpeed, sameSpeed, sessionStore } from './speed';
 import { defaultVideoScale } from './settings';
 import { switchStore } from '../sources/sourceSwitch';
+import { isFeatureEnabled } from '../features';
+import { useFeatureState } from '../useFeatures';
 
 type VideoLike = {
     state: {
@@ -49,30 +56,36 @@ const isShellVideo = (manifest: VideoLike['state']['manifest']) =>
 
 const usePersoVideo = <V extends VideoLike>(video: V, streamVideoScale?: string | null): V => {
     const platform = usePlatform();
-    const shellActive = platform.shell.active === true;
+    const features = useFeatureState();
+    const speedOn = isFeatureEnabled('speed', features);
+    const zoomOn = isFeatureEnabled('zoomDefault', features);
+    const sourcesOn = isFeatureEnabled('sources', features);
+    const shellActive = platform.shell.active === true && (speedOn || zoomOn || sourcesOn);
     const { on, off } = platform.shell;
     const [mpvSpeed, setMpvSpeed] = useState<number | null>(lastMpvSpeed);
 
     // Read at event time, without registering the listeners again.
-    const latest = useRef({ video, streamVideoScale });
-    latest.current = { video, streamVideoScale };
+    const latest = useRef({ video, streamVideoScale, speedOn, zoomOn, sourcesOn });
+    latest.current = { video, streamVideoScale, speedOn, zoomOn, sourcesOn };
 
     useEffect(() => {
         if (!shellActive) return;
 
         const onFileLoad = () => {
-            const { video, streamVideoScale } = latest.current;
+            const { video, streamVideoScale, speedOn, zoomOn, sourcesOn } = latest.current;
             if (!isShellVideo(video.state.manifest)) return;
             // During a change of source, every load (the old file stops, the new
             // one starts) gets the speed and zoom of the old source.
-            const carried = switchStore.active(Date.now());
-            const speed = carried !== null && isValidSpeed(carried.speed) ? carried.speed : readDefaultSpeed(sessionStore());
+            const carried = sourcesOn ? switchStore.active(Date.now()) : null;
+            const speed = carried !== null && isValidSpeed(carried.speed) ? carried.speed : speedOn ? readDefaultSpeed(sessionStore()) : null;
             if (speed !== null) video.setPlaybackSpeed(speed);
-            video.setVideoScale(streamVideoScale ?? carried?.videoScale ?? defaultVideoScale());
+            // Zoom off: only a carried zoom (with the stream's own first), else Stremio's.
+            const scale = zoomOn ? streamVideoScale ?? carried?.videoScale ?? defaultVideoScale() : carried?.videoScale ? streamVideoScale ?? carried.videoScale : null;
+            if (scale) video.setVideoScale(scale);
         };
 
         const onPropChange = (change: ShellEvent) => {
-            if (change?.name === 'speed' && isValidSpeed(change.data)) {
+            if (change?.name === 'speed' && isValidSpeed(change.data) && latest.current.speedOn) {
                 captureDefaultSpeed(sessionStore(), change.data);
                 lastMpvSpeed = change.data;
                 setMpvSpeed(change.data);
@@ -98,7 +111,7 @@ const usePersoVideo = <V extends VideoLike>(video: V, streamVideoScale?: string 
     // ShellVideo reports the same mpv events, so the two agree except while its
     // copy is stale. Only then is the state replaced, by an object kept across
     // renders: effects that depend on `video.state` must not run for nothing.
-    const stale = isShellVideo(video.state.manifest) && video.state.playbackSpeed !== null && mpvSpeed !== null && !sameSpeed(mpvSpeed, video.state.playbackSpeed);
+    const stale = speedOn && isShellVideo(video.state.manifest) && video.state.playbackSpeed !== null && mpvSpeed !== null && !sameSpeed(mpvSpeed, video.state.playbackSpeed);
     const state = useMemo(() => (
         stale ? { ...video.state, playbackSpeed: mpvSpeed } : video.state
     ), [stale, video.state, mpvSpeed]);

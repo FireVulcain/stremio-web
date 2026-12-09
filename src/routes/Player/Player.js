@@ -43,6 +43,7 @@ const { useAlassSync } = require('stremio/custom/autosync'); // fork: alass sync
 const { useSources, SourcesLayer } = require('stremio/custom/sources'); // fork: sources drawer, see CUSTOM.md
 const { useSeekThumbnails } = require('stremio/custom/thumbs'); // fork: seek-bar thumbnails, see CUSTOM.md
 const { usePersoVideo, usePersoAudio, usePersoSpeedKeys, SpeedOsd } = require('stremio/custom/perso'); // fork: perso, see CUSTOM.md
+const { isFeatureEnabled, useFeatureLog } = require('stremio/custom/useFeatures'); // fork: feature switches, see CUSTOM.md
 const styles = require('./styles');
 const Video = require('./Video');
 const { default: Indicator } = require('./Indicator/Indicator');
@@ -86,6 +87,7 @@ const Player = () => {
     const isTorrent = typeof player.selected?.stream.infoHash === 'string' ||
         player.selected?.stream.url?.startsWith('magnet:') === true;
     const streamingServerOffline = streamingServer.settings?.type === 'Err';
+    useFeatureLog(); // fork: feature switches, see CUSTOM.md
     const video = usePersoVideo(useVideo(), player.streamState?.videoScale); // fork: perso, see CUSTOM.md
     usePersoAudio(video, settings); // fork: perso, see CUSTOM.md
     const videoLoading = video.state.buffering || !video.state.loaded;
@@ -415,7 +417,7 @@ const Player = () => {
 
     const onPlaybackSpeedChanged = React.useCallback((speed) => {
         video.setPlaybackSpeed(speed);
-        // fork: perso, the speed is not kept in the stream state, see CUSTOM.md
+        if (!isFeatureEnabled('speed')) streamStateChanged({ playbackSpeed: speed }); // fork: perso, not kept with "speed" on, see CUSTOM.md
     }, [video.setPlaybackSpeed, streamStateChanged]);
 
     const onVideoScaleChanged = React.useCallback(() => {
@@ -719,7 +721,15 @@ const Player = () => {
         }
     }, [player.title, video.state.manifest, video.setMediaTitle]);
 
-    // fork: perso, no stored speed applied on load (usePersoVideo sets mpv.conf's), see CUSTOM.md
+    React.useEffect(() => {
+        const speed = player.streamState?.playbackSpeed;
+        if (isFeatureEnabled('speed')) return; // fork: perso, usePersoVideo sets mpv.conf's speed instead, see CUSTOM.md
+        if (video.state.stream === null || !video.state.manifest?.props.includes('playbackSpeed') || typeof speed !== 'number') {
+            return;
+        }
+
+        video.setPlaybackSpeed(speed);
+    }, [player.streamState?.playbackSpeed, video.state.manifest, video.state.stream, video.setPlaybackSpeed]);
 
     React.useEffect(() => {
         if (!Array.isArray(video.state.audioTracks) || video.state.audioTracks.length === 0) {
@@ -1204,7 +1214,7 @@ const Player = () => {
                 onVideoScaleChanged={onVideoScaleChanged}
                 onToggleStatisticsMenu={toggleStatisticsMenu}
                 onToggleSideDrawer={toggleSideDrawer}
-                onToggleSources={isEpg ? undefined : toggleSources} // fork: sources drawer, see CUSTOM.md
+                onToggleSources={isEpg || !sources.available ? undefined : toggleSources} // fork: sources drawer, see CUSTOM.md
                 seekThumbnails={isEpg ? null : seekThumbnails} // fork: seek-bar thumbnails, see CUSTOM.md
                 buttonsMenuOpen={buttonsMenuOpen}
                 onToggleButtonsMenu={toggleButtonsMenu}

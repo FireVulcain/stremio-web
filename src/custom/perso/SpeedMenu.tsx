@@ -4,6 +4,8 @@
 // From top to bottom: the current speed between - and + (0.1 each), the
 // slider, then one row of presets ending with "Défaut", the start speed read
 // from mpv.conf (see readDefaultSpeed), shown only when it is known.
+//
+// Feature "speed" (src/custom/features.ts) off: upstream's own menu.
 
 import React, { forwardRef, memo, useCallback, useMemo } from 'react';
 import classNames from 'classnames';
@@ -13,6 +15,9 @@ import { Button } from 'stremio/components';
 import Slider from 'stremio/components/Slider';
 import { formatRate, formatSpeed, MAX_SPEED, MIN_SPEED, PRESETS, readDefaultSpeed, roundSpeed, sameSpeed, sessionStore, SPEED_STEP, stepSpeed } from './speed';
 import styles from './SpeedMenu.less';
+import UpstreamSpeedMenu from 'stremio/routes/Player/SpeedMenu';
+import { isFeatureEnabled } from '../features';
+import { useFeatureState } from '../useFeatures';
 
 type Props = {
     className?: string,
@@ -118,4 +123,15 @@ const SpeedMenu = forwardRef<HTMLDivElement, Props>(({ className, playbackSpeed,
 
 SpeedMenu.displayName = 'SpeedMenu';
 
-export default memo(SpeedMenu);
+const PersoSpeedMenu = memo(SpeedMenu);
+
+const ForkSpeedMenu = forwardRef<HTMLDivElement, Props>((props, ref) => (
+    isFeatureEnabled('speed', useFeatureState()) ?
+        <PersoSpeedMenu ref={ref} {...props} />
+        :
+        <UpstreamSpeedMenu ref={ref} {...props} />
+));
+
+ForkSpeedMenu.displayName = 'ForkSpeedMenu';
+
+export default memo(ForkSpeedMenu);

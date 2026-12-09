@@ -80,9 +80,9 @@
                 "combos": [["G"], ["H"]]
             },
             {
-                "name": "persoSpeed",
-                "label": "Vitesse -0,1 / +0,1",
-                "combos": [["S"], ["D"], ["["], ["]"]]
+                "name": "speed",
+                "label": "SETTINGS_SHORTCUT_PLAYBACK_SPEED",
+                "combos": [["["], ["]"]]
             },
             {
                 "name": "videoScale",
@@ -97,7 +97,7 @@
             {
                 "name": "subtitlesMenu",
                 "label": "SETTINGS_SHORTCUT_MENU_SUBTITLES",
-                "combos": [["J"]]
+                "combos": [["S"]]
             },
             {
                 "name": "audioMenu",
@@ -117,7 +117,7 @@
             {
                 "name": "statisticsMenu",
                 "label": "SETTINGS_SHORTCUT_MENU_STATISTICS",
-                "combos": [["Shift", "D"]]
+                "combos": [["D"]]
             },
             {
                 "name": "playNext",

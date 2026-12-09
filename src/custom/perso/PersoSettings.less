@@ -21,3 +21,16 @@
         border-color: var(--foreground-color-primary);
     }
 }
+
+// A feature (src/custom/features.ts): its switch, then its settings, set in
+// from the left. A feature that does not run has its settings dimmed.
+.feature {
+    .feature-settings {
+        margin-left: 1.25rem;
+        border-left: 0.15rem solid var(--overlay-color, rgba(255, 255, 255, 0.2));
+    }
+
+    &.inactive .feature-settings {
+        opacity: 0.5;
+    }
+}

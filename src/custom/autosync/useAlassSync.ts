@@ -4,6 +4,11 @@
 // lists one synced entry per original track, and notes the tracks the user
 // picks in the menu (a manual choice is the only thing that stops a sync from
 // selecting its result). Every other upstream prop is left untouched.
+//
+// Features (src/custom/features.ts): "alassSync" (the sync button), "bestFr"
+// (Meilleur FR, button and automatic search) and "bestAfterSwitch" (subtitle
+// after a change of source). With the first two off, the menu props are
+// returned as they are, the same object, and the service is never called.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { languages, useToast } from 'stremio/common';
@@ -19,6 +24,8 @@ import { resolveVideo } from './resolveVideo';
 import type { StreamLike, StatisticsSelection } from './resolveVideo';
 import { loadSettings, MODE_LABELS, MODE_TITLES, MODES, saveMode } from './settings';
 import type { AlassMode } from './settings';
+import { isFeatureEnabled } from '../features';
+import { useFeatureState } from '../useFeatures';
 
 export const TRACK_PREFIX = 'ALASS_';
 const ORIGIN = 'SYNCHRO AUTO';
@@ -94,7 +101,10 @@ export type SwitchPrompt = {
 };
 
 export type AlassSyncProps = {
-    best: BestFrProps,
+    // null: feature "bestFr" off.
+    best: BestFrProps | null,
+    // false: feature "alassSync" off (Meilleur FR alone).
+    syncEnabled: boolean,
     // Subtitle shown now, for a change of source (src/custom/sources).
     selectionIntent: () => SubtitleIntent,
     prompt: SwitchPrompt | null,
@@ -170,8 +180,13 @@ const selectedAudio = (tracks: AudioTrack[] | null | undefined, selectedId: stri
     };
 };
 
-const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, menuProps }: Args<P>): P & { alassSync: AlassSyncProps } => {
+const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, menuProps }: Args<P>): P & { alassSync?: AlassSyncProps } => {
     const toast = useToast();
+    const features = useFeatureState();
+    const syncOn = isFeatureEnabled('alassSync', features);
+    const bestOn = isFeatureEnabled('bestFr', features);
+    const afterSwitchOn = isFeatureEnabled('bestAfterSwitch', features);
+    const active = syncOn || bestOn;
     const [settings] = useState(loadSettings);
     const [mode, setMode] = useState<AlassMode>(settings.mode);
     const [state, setState] = useState<AlassSyncState>('idle');
@@ -234,6 +249,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
     }, [toast]);
 
     useEffect(() => {
+        if (!active) return undefined;
         let cancelled = false;
         checkHealth(settings.serviceUrl).then((health) => {
             if (!cancelled) onHealth(health);
@@ -241,7 +257,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         return () => {
             cancelled = true;
         };
-    }, [settings.serviceUrl, videoStream, onHealth]);
+    }, [active, settings.serviceUrl, videoStream, onHealth]);
 
     useEffect(() => {
         abortRef.current?.abort();
@@ -264,7 +280,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         setPrompt(null);
         switchTrigger.current = new AutoTrigger();
         // A change of source made in the drawer: the subtitle of the old one.
-        const intent = videoStream ? switchStore.takeSubtitle(stream, Date.now()) : null;
+        const intent = videoStream && afterSwitchOn ? switchStore.takeSubtitle(stream, Date.now()) : null;
         switchIntent.current = intent;
         if (intent !== null) {
             // The choice made on the old source stands: no automatic Meilleur FR
@@ -758,7 +774,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
     // the service skips the audio fallback ("switch"), answered by a prompt.
     useEffect(() => {
         const intent = switchIntent.current;
-        if (!videoStream || intent?.kind !== 'fr') return undefined;
+        if (!bestOn || !videoStream || intent?.kind !== 'fr') return undefined;
         const trigger = switchTrigger.current;
         const urls = frenchCandidates(menuProps.extraSubtitlesTracks, TRACK_PREFIX, settings.bestMax).map((candidate) => candidate.url);
         const delay = trigger.observe(urls, Date.now()) ?? (trigger.done ? null : MAX_WAIT_MS);
@@ -775,13 +791,13 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             });
         }, delay);
         return () => clearTimeout(timer);
-    }, [menuProps.extraSubtitlesTracks, videoStream, settings, onHealth, runBest, uiLog]);
+    }, [bestOn, menuProps.extraSubtitlesTracks, videoStream, settings, onHealth, runBest, uiLog]);
 
     // After a change of source with another language shown: offer to sync its
     // equivalent on the new source (same addon URL, else language and addon).
     useEffect(() => {
         const intent = switchIntent.current;
-        if (!videoStream || intent?.kind !== 'other') return undefined;
+        if (!syncOn || !videoStream || intent?.kind !== 'other') return undefined;
         const log = uiLog.run();
         if (intent.embedded) {
             // Embedded tracks come with the new file: nothing to sync.
@@ -819,13 +835,13 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             if (switchIntent.current === intent) offer(null);
         }, MAX_WAIT_MS);
         return () => clearTimeout(timer);
-    }, [menuProps.extraSubtitlesTracks, videoStream, uiLog]);
+    }, [syncOn, menuProps.extraSubtitlesTracks, videoStream, uiLog]);
 
     // Automatic search when a video loads, once the addons' French list settles.
     // The service runs it only when the reference has Matroska timings (no
     // request per candidate); otherwise it answers "skipped" at once.
     useEffect(() => {
-        if (!settings.bestAuto || !videoStream) return undefined;
+        if (!bestOn || !settings.bestAuto || !videoStream) return undefined;
         const trigger = autoTrigger.current;
         const urls = frenchCandidates(menuProps.extraSubtitlesTracks, TRACK_PREFIX, settings.bestMax).map((candidate) => candidate.url);
         const delay = trigger.observe(urls, Date.now());
@@ -841,7 +857,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             });
         }, delay);
         return () => clearTimeout(timer);
-    }, [menuProps.extraSubtitlesTracks, videoStream, settings, onHealth, runBest, uiLog]);
+    }, [bestOn, menuProps.extraSubtitlesTracks, videoStream, settings, onHealth, runBest, uiLog]);
 
     const syncRef = useRef<(track?: Track) => void>(() => undefined);
     const onClick = useCallback(() => {
@@ -904,7 +920,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             displayState === 'done' ? 'Resynchroniser (alass)' : 'Synchro auto (alass)';
 
     const bestDisplay: AlassSyncState = (serviceUp === false || incompatible !== undefined) && bestState !== 'syncing' ? 'offline' : bestState;
-    const best = useMemo<BestFrProps>(() => ({
+    const best = useMemo<BestFrProps | null>(() => !bestOn ? null : ({
         state: bestDisplay,
         label: bestDisplay === 'syncing' ? bestStep ?? 'Meilleur FR en cours' : bestDisplay === 'done' ? 'Meilleur FR (relancer)' : 'Meilleur FR',
         title: bestDisplay === 'offline' ?
@@ -912,10 +928,11 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
             :
             `Choisit et synchronise le meilleur sous-titre FR des addons (jusqu'à ${settings.bestMax} testés)`,
         onClick: onBestClick,
-    }), [bestDisplay, bestStep, onBestClick, settings.bestMax]);
+    }), [bestOn, bestDisplay, bestStep, onBestClick, settings.bestMax]);
 
     const alassSync = useMemo<AlassSyncProps>(() => ({
         best,
+        syncEnabled: syncOn,
         selectionIntent,
         prompt,
         state: displayState,
@@ -929,7 +946,7 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
         modeTitle: MODE_TITLES[mode],
         onClick,
         onModeChange,
-    }), [best, selectionIntent, prompt, displayState, incompatible, label, mode, onClick, onModeChange, settings.serviceUrl]);
+    }), [best, syncOn, selectionIntent, prompt, displayState, incompatible, label, mode, onClick, onModeChange, settings.serviceUrl]);
 
     // One synced entry per original track in the menu: the newest listed (and
     // the one shown, if the user picked an older one).
@@ -971,13 +988,14 @@ const useAlassSync = <P extends MenuProps>({ player, video, streamingServer, men
     }, [notePick]);
     const hasEmbeddedCallback = typeof menuProps.onSubtitlesTrackSelected === 'function';
 
-    return useMemo(() => ({
+    // Both features off: Stremio's own menu, untouched.
+    return useMemo(() => !active ? menuProps : ({
         ...menuProps,
         extraSubtitlesTracks,
         onExtraSubtitlesTrackSelected,
         ...(hasEmbeddedCallback ? { onSubtitlesTrackSelected } : {}),
         alassSync,
-    }), [menuProps, extraSubtitlesTracks, onExtraSubtitlesTrackSelected, hasEmbeddedCallback, onSubtitlesTrackSelected, alassSync]);
+    }), [active, menuProps, extraSubtitlesTracks, onExtraSubtitlesTrackSelected, hasEmbeddedCallback, onSubtitlesTrackSelected, alassSync]);
 };
 
 export default useAlassSync;

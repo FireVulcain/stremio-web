@@ -5,6 +5,10 @@
 // service, which writes them to its log (POST /ui-log, autosync/uilog.py). A
 // future problem can then be diagnosed from the logs alone. Never a stream URL,
 // a track id or subtitle text: kinds, counts, positions and our own messages.
+//
+// Feature "uiLog" (src/custom/features.ts): off, nothing is queued or sent.
+
+import { isFeatureEnabled } from '../features';
 
 export type UiEventName =
     'click' | 'job-started' |
@@ -22,7 +26,9 @@ export type UiEventName =
     // served from the cache, extracted (requests, bytes, time), cancelled, paused
     // (buffering), refused by the server, budget reached, unavailable.
     'thumbs-index' | 'thumb-requested' | 'thumb-cache' | 'thumb-extracted' | 'thumb-cancelled' |
-    'thumb-paused' | 'thumb-refused' | 'thumb-budget' | 'thumb-unavailable';
+    'thumb-paused' | 'thumb-refused' | 'thumb-budget' | 'thumb-unavailable' |
+    // Feature switches when the player starts (src/custom/features.ts).
+    'features';
 
 export type UiDetails = Record<string, string | number | boolean | null | undefined>;
 
@@ -105,6 +111,7 @@ export class UiLog {
     }
 
     private push(entry: UiEvent) {
+        if (!isFeatureEnabled('uiLog')) return;
         this.queue.push(entry);
         if (this.queue.length > MAX_QUEUE) this.queue.splice(0, this.queue.length - MAX_QUEUE);
         if (this.queue.length >= MAX_BATCH) {

@@ -19,15 +19,17 @@ const ICONS: Record<AlassSyncProps['state'], string | null> = {
     error: 'reset',
 };
 
-const AlassSync = ({ best, state, label, title, modeLabel, modeTitle, onClick, onModeChange, compact }: Props) => {
+// Each row only with its feature on (src/custom/features.ts): Meilleur FR
+// ("bestFr", best is null when off) and the sync ("alassSync").
+const AlassSync = ({ best, syncEnabled, state, label, title, modeLabel, modeTitle, onClick, onModeChange, compact }: Props) => {
     const icon = ICONS[state];
     const syncing = state === 'syncing';
-    const bestIcon = ICONS[best.state];
-    const bestSyncing = best.state === 'syncing';
+    const bestIcon = best ? ICONS[best.state] : null;
+    const bestSyncing = best?.state === 'syncing';
 
     return (
         <div className={classNames(styles['alass-sync'], { [styles['compact']]: compact })}>
-            <div className={styles['row']}>
+            {best ? <div className={styles['row']}>
                 <Button
                     className={classNames(styles['sync-button'], styles['best-button'], styles[best.state])}
                     title={best.title}
@@ -38,8 +40,8 @@ const AlassSync = ({ best, state, label, title, modeLabel, modeTitle, onClick, o
                     {bestIcon ? <Icon className={styles['icon']} name={bestIcon === 'rotate' ? 'subtitles' : bestIcon} /> : null}
                     <div className={styles['label']}>{best.label}</div>
                 </Button>
-            </div>
-            <div className={styles['row']}>
+            </div> : null}
+            {syncEnabled ? <div className={styles['row']}>
                 <Button
                     className={classNames(styles['sync-button'], styles[state])}
                     title={title}
@@ -58,7 +60,7 @@ const AlassSync = ({ best, state, label, title, modeLabel, modeTitle, onClick, o
                 >
                     {modeLabel}
                 </Button>
-            </div>
+            </div> : null}
         </div>
     );
 };

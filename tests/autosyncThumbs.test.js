@@ -65,9 +65,10 @@ describe('isTorrentTarget and canExtract', () => {
 });
 
 describe('thumbnail settings', () => {
-    it('defaults: on, 300 ms, 20 s, 300 requests, no torrents', () => {
+    // Their on/off is the feature "thumbs" (autosyncFeatures.test.js).
+    it('defaults: 300 ms, 20 s, 300 requests, no torrents', () => {
         const settings = perso.loadSettings(memoryStorage());
-        expect(settings.thumbsEnabled).toBe(true);
+        expect(settings).not.toHaveProperty('thumbsEnabled');
         expect(settings.thumbsDelayMs).toBe(300);
         expect(settings.thumbsGridS).toBe(20);
         expect(settings.thumbsBudget).toBe(300);
@@ -75,11 +76,10 @@ describe('thumbnail settings', () => {
     });
 
     it('keeps values within their bounds', () => {
-        const storage = memoryStorage({ autosyncPerso: JSON.stringify({ thumbsDelayMs: 5, thumbsGridS: 999, thumbsBudget: 'x', thumbsEnabled: false }) });
+        const storage = memoryStorage({ autosyncPerso: JSON.stringify({ thumbsDelayMs: 5, thumbsGridS: 999, thumbsBudget: 'x' }) });
         const settings = perso.loadSettings(storage);
         expect(settings.thumbsDelayMs).toBe(100);
         expect(settings.thumbsGridS).toBe(120);
         expect(settings.thumbsBudget).toBe(300);
-        expect(settings.thumbsEnabled).toBe(false);
     });
 });

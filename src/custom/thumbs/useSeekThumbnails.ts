@@ -1,9 +1,10 @@
 // Fork addition: seek-bar thumbnails, the controller of the video being played.
 // See CUSTOM.md ("Chantier miniatures").
 //
-// Off in Settings > Player > Autosync / perso: null, the seek bar shows the
-// time only. On: the index is asked for once the video is loaded, and the
-// thumbnails pause while the player is buffering.
+// Feature "thumbs" (src/custom/features.ts) off: null, the seek bar shows the
+// time only, and nothing is asked of the service (no index preloaded). On: the
+// index is asked for once the video is loaded, and the thumbnails pause while
+// the player is buffering.
 
 import { useEffect, useMemo, useState } from 'react';
 import { sendUiEvents } from '../autosync/client';
@@ -11,6 +12,8 @@ import { resolveVideo, StatisticsSelection, StreamLike } from '../autosync/resol
 import { loadSettings as loadAutosyncSettings } from '../autosync/settings';
 import { UiLog } from '../autosync/uiLog';
 import { loadSettings as loadPersoSettings } from '../perso/settings';
+import { isFeatureEnabled } from '../features';
+import { useFeatureState } from '../useFeatures';
 import { ThumbController } from './ThumbController';
 import { isTorrentTarget } from './thumbLogic';
 
@@ -21,6 +24,7 @@ type Args = {
 };
 
 const useSeekThumbnails = ({ player, video, streamingServer }: Args): ThumbController | null => {
+    const enabled = isFeatureEnabled('thumbs', useFeatureState());
     const [uiLog] = useState(() => new UiLog((events) => sendUiEvents(loadAutosyncSettings().serviceUrl, events)));
     const stream = player.selected?.stream ?? null;
     const serverUrl = streamingServer.selected?.transportUrl;
@@ -30,14 +34,14 @@ const useSeekThumbnails = ({ player, video, streamingServer }: Args): ThumbContr
         [stream, serverUrl]);
     const controller = useMemo(() => {
         const settings = loadPersoSettings();
-        if (!settings.thumbsEnabled || target === null) return null;
+        if (!enabled || target === null) return null;
         return new ThumbController(target, {
             delayMs: settings.thumbsDelayMs,
             gridS: settings.thumbsGridS,
             budget: settings.thumbsBudget,
             torrents: settings.thumbsTorrents,
         }, loadAutosyncSettings().serviceUrl, () => uiLog.run(), isTorrentTarget(target, stream));
-    }, [target?.url, target?.key, uiLog]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [enabled, target?.url, target?.key, uiLog]); // eslint-disable-line react-hooks/exhaustive-deps
 
     useEffect(() => () => controller?.dispose(), [controller]);
 

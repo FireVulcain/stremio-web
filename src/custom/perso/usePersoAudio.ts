@@ -15,6 +15,9 @@
 // pick again for the same tracks. A track chosen by hand in the audio menu is
 // left alone: one pick per load, and it is not stored in the stream state, so
 // the next video gets its own pick.
+//
+// Feature "audioAuto" (src/custom/features.ts) off: no listener, Stremio's
+// own pick stays.
 
 import { useEffect, useRef, useState } from 'react';
 import { usePlatform, useToast } from 'stremio/common';
@@ -22,6 +25,8 @@ import { chooseAudioTrack, normalizeList, summarizeTracks } from './audioSelect'
 import type { AudioChoice, MpvTrack } from './audioSelect';
 import { loadSettings } from './settings';
 import { persoLog } from './persoLog';
+import { isFeatureEnabled } from '../features';
+import { useFeatureState } from '../useFeatures';
 
 type VideoLike = {
     setAudioTrack: (id: string) => void,
@@ -49,7 +54,8 @@ const REASON_LABELS: Record<AudioChoice['reason'], string> = {
 const usePersoAudio = (video: VideoLike, settings: StremioSettings) => {
     const platform = usePlatform();
     const toast = useToast();
-    const shellActive = platform.shell.active === true;
+    const enabled = isFeatureEnabled('audioAuto', useFeatureState());
+    const shellActive = platform.shell.active === true && enabled;
     const { on, off } = platform.shell;
     const [pending, setPending] = useState<Pending | null>(null);
 
@@ -95,7 +101,7 @@ const usePersoAudio = (video: VideoLike, settings: StremioSettings) => {
         const timer = setTimeout(() => {
             const { video, settings, toast } = latest.current;
             const perso = loadSettings();
-            if (!perso.audioAuto) return;
+            if (!isFeatureEnabled('audioAuto')) return;
 
             const choice = chooseAudioTrack(pending.tracks, {
                 blacklist: perso.audioBlacklist,
