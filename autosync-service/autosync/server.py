@@ -35,7 +35,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
-from . import best, uilog
+from . import best, thumbs, uilog
 from .instancelock import acquire_instance_lock
 from .config import API_VERSION, HOST, VERSION, Settings, load_settings
 from .logs import setup_logging
@@ -602,6 +602,69 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Sync events of the UI, written to the service log (see uilog.py)."""
         payload = await read_json(request, uilog.MAX_BODY_BYTES)
         return {"ok": True, "written": uilog.write_events(payload, ui_rate)}
+
+    # ---- seek-bar thumbnails (thumbs.py) -------------------------------------
+
+    thumb_service = thumbs.Thumbs(settings, references_dir, settings.data_path / "thumbs")
+    THUMB_BODY = 16 * 1024
+
+    def thumb_target(payload: dict) -> tuple[VideoSource, int] | dict:
+        video = payload.get("video")
+        if not isinstance(video, dict):
+            raise BadRequest("Vidéo manquante.")
+        source = validate_video(video)
+        if thumbs.is_torrent(source.url) and payload.get("allowTorrent") is not True:
+            return {"status": "disabled", "reason": "torrent"}
+        budget = payload.get("budget")
+        if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
+            budget = settings.thumbs_budget_default
+        return source, min(budget, settings.thumbs_budget_cap)
+
+    def jobs_running() -> bool:
+        return any(j.status == "running" for j in jobs.values())
+
+    @app.post("/thumbs/prepare")
+    async def thumbs_prepare(request: Request):
+        """Index of the video ahead of the first hover (disk cache, else read now)."""
+        target = thumb_target(await read_json(request, THUMB_BODY))
+        if isinstance(target, dict):
+            return target
+        if jobs_running():
+            return {"status": "busy", "reason": "synchro en cours"}
+        source, budget = target
+        return await asyncio.to_thread(thumb_service.prepare, source.key, source.url, budget)
+
+    @app.post("/thumbs/frame")
+    async def thumbs_frame(request: Request):
+        """The thumbnail of a position: disk cache, else one key frame read and decoded."""
+        payload = await read_json(request, THUMB_BODY)
+        target = thumb_target(payload)
+        if isinstance(target, dict):
+            return target
+        source, budget = target
+        position = payload.get("positionMs")
+        grid = payload.get("gridMs")
+        token = payload.get("token")
+        if not isinstance(position, (int, float)) or isinstance(position, bool) or not 0 <= position < 1e9:
+            raise BadRequest("Position invalide.")
+        if not isinstance(grid, int) or isinstance(grid, bool) or not 1000 <= grid <= 600_000:
+            grid = 20_000
+        if not isinstance(token, str) or not 0 < len(token) <= 64:
+            raise BadRequest("Jeton invalide.")
+        if jobs_running():
+            # The sync has the connection: only what is already on disk.
+            result = await asyncio.to_thread(thumb_service.cached, source.key, source.url, int(position), grid)
+            return (result or thumbs.Result("busy", reason="synchro en cours")).to_dict()
+        result = await asyncio.to_thread(thumb_service.frame, source.key, source.url, int(position), grid,
+                                         budget, token)
+        return result.to_dict()
+
+    @app.post("/thumbs/cancel")
+    async def thumbs_cancel(request: Request):
+        payload = await read_json(request, THUMB_BODY)
+        token = payload.get("token")
+        thumb_service.cancel(token if isinstance(token, str) else None)
+        return {"ok": True}
 
     @app.get("/result/{name}")
     async def result(name: str):

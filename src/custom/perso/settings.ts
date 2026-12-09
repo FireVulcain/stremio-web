@@ -21,7 +21,21 @@ export const DEFAULT_AUDIO_PREFERRED: string[] = [];
 // Matched as whole words, any case. Cyrillic in a title already counts.
 export const DEFAULT_AUDIO_MARKERS = ['MVO', 'DVO', 'AVO', 'Rus', 'Russian', 'Дубляж', 'Многоголосый', 'Двухголосый', 'Одноголосый', 'Закадровый'];
 
+// Seek-bar thumbnails (src/custom/thumbs): on/off, cursor stop before an
+// extraction, grid of the positions, request budget per video, torrents.
+export const DEFAULT_THUMBS_DELAY_MS = 300;
+export const THUMBS_DELAY_RANGE: [number, number] = [100, 2000];
+export const DEFAULT_THUMBS_GRID_S = 20;
+export const THUMBS_GRID_RANGE: [number, number] = [5, 120];
+export const DEFAULT_THUMBS_BUDGET = 300;
+export const THUMBS_BUDGET_RANGE: [number, number] = [20, 2000];
+
 type StoredSettings = {
+    thumbsEnabled?: boolean,
+    thumbsDelayMs?: number,
+    thumbsGridS?: number,
+    thumbsBudget?: number,
+    thumbsTorrents?: boolean,
     videoScale?: VideoScale,
     audioAuto?: boolean,
     audioBlacklist?: string[],
@@ -30,12 +44,21 @@ type StoredSettings = {
 };
 
 export type PersoSettings = {
+    thumbsEnabled: boolean,
+    thumbsDelayMs: number,
+    thumbsGridS: number,
+    thumbsBudget: number,
+    thumbsTorrents: boolean,
     videoScale: VideoScale,
     audioAuto: boolean,
     audioBlacklist: string[],
     audioPreferred: string[],
     audioMarkers: string[],
 };
+
+export const clampInt = (value: unknown, [min, max]: [number, number], fallback: number) => (
+    typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : fallback
+);
 
 const stringList = (value: unknown, fallback: string[]) => (
     Array.isArray(value) && value.every((item) => typeof item === 'string') ? value : fallback
@@ -77,6 +100,11 @@ const read = (storage: SettingsStorage | null): StoredSettings => {
 export const loadSettings = (storage: SettingsStorage | null = localStore()): PersoSettings => {
     const stored = read(storage);
     return {
+        thumbsEnabled: typeof stored.thumbsEnabled === 'boolean' ? stored.thumbsEnabled : true,
+        thumbsDelayMs: clampInt(stored.thumbsDelayMs, THUMBS_DELAY_RANGE, DEFAULT_THUMBS_DELAY_MS),
+        thumbsGridS: clampInt(stored.thumbsGridS, THUMBS_GRID_RANGE, DEFAULT_THUMBS_GRID_S),
+        thumbsBudget: clampInt(stored.thumbsBudget, THUMBS_BUDGET_RANGE, DEFAULT_THUMBS_BUDGET),
+        thumbsTorrents: stored.thumbsTorrents === true,
         videoScale: stored.videoScale && VIDEO_SCALES.includes(stored.videoScale) ? stored.videoScale : DEFAULT_VIDEO_SCALE,
         audioAuto: typeof stored.audioAuto === 'boolean' ? stored.audioAuto : true,
         audioBlacklist: stringList(stored.audioBlacklist, DEFAULT_AUDIO_BLACKLIST),

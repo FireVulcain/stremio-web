@@ -1,0 +1,41 @@
+// Fork addition: seek-bar thumbnail, inside the time tooltip of the seek bar.
+// See CUSTOM.md.
+
+.thumbnail {
+    position: relative;
+    width: 15rem;
+    margin: -0.2rem -0.6rem 0.4rem;
+    overflow: hidden;
+    border-radius: calc(var(--border-radius) * 0.75);
+    background-color: rgba(0, 0, 0, 0.5);
+
+    .image, .stale {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+    }
+
+    .placeholder {
+        position: absolute;
+        inset: 0;
+    }
+
+    .stale {
+        opacity: 0.35;
+        filter: blur(2px);
+    }
+
+    .pulse {
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.12), transparent);
+        background-size: 200% 100%;
+        animation: thumb-wait 1.1s linear infinite;
+    }
+}
+
+@keyframes thumb-wait {
+    from { background-position: 200% 0; }
+    to { background-position: -200% 0; }
+}

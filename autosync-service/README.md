@@ -265,7 +265,10 @@ par recherche, en cache par vidéo dans `data/subtitles/` (gardé
 **Journal.** Chaque candidat (rang, addon, langue, score, correspondance,
 couverture, simplicité, déjà calé, erreur) et le choix vont dans
 `service.log`, par le service et par l'UI (`best-start`, `best-skipped`,
-`best-candidate`, `best-chosen`, `best-error`), et ceux du tiroir des
+`best-candidate`, `best-chosen`, `best-error`), ceux des miniatures
+(`thumbs-index`, `thumb-requested`, `thumb-cache`, `thumb-extracted`,
+`thumb-cancelled`, `thumb-paused`, `thumb-refused`, `thumb-budget`,
+`thumb-unavailable`), et ceux du tiroir des
 sources de l'UI (`sources-open`, `source-chosen`, `source-loaded`,
 `source-failed`, `source-subtitles`).
 
@@ -274,6 +277,60 @@ local : le FR d'une autre release (score 88 %, zones) seul en 8,8 s et 7
 requêtes (celles de l'index) ; avec en plus la piste de la même release, 2,5 s
 et aucune requête (index en cache) : la piste de la même release gagne, gardée
 telle quelle.
+
+## Miniatures de la barre de lecture
+
+Au survol de la barre de lecture, l'UI montre l'image de la position
+(`src/custom/thumbs/`). Le service la lit à la demande (`autosync/thumbs.py`),
+seulement pour les fichiers indexés : Matroska avec sommaire (Cues) de la piste
+vidéo, MP4 en H.264 ou HEVC (tables d'échantillons du `moov`). Sans index, pas
+de miniature : jamais de lecture ffmpeg ni de planche générée d'avance.
+
+- **Index.** Le sommaire Matroska est celui de la synchro
+  (`mkvindex.read_index`, format 2 : piste vidéo en plus), dans le même cache
+  disque par vidéo (`data/references/<vidéo>.mkvindex.json`) : lu une fois pour
+  les deux. Le `moov` d'un MP4 va dans `<vidéo>.mp4index.json`, un fichier sans
+  index dans `<vidéo>.noindex`. L'UI le demande au chargement de la vidéo
+  (`/thumbs/prepare`), pour que le premier survol soit immédiat. Les 64 premiers
+  Kio du fichier servent à reconnaître le format puis à l'index : sur un MKV,
+  Info et Tracks y sont en général, et l'index coûte 3 requêtes.
+- **Une image clé, une requête.** Celle du sommaire la plus proche de la
+  position. MKV : la taille d'une image clé n'est connue qu'une fois lue ; la
+  lecture prend le plus petit de 1,5 fois la plus grosse déjà vue (une
+  estimation par le débit au départ) et de la distance jusqu'à l'image clé
+  suivante dans le sommaire, qui la borne à coup sûr. Plus grosse que prévu :
+  une seconde lecture du reste, exactement. La longueur de l'en-tête de cluster,
+  apprise à la première lecture, permet ensuite de lire à partir de l'image clé
+  elle-même. MP4 : la taille exacte vient des tables. L'image est décodée en
+  local (un petit MKV d'une image, ou un flux H.264/HEVC brut avec ses
+  paramètres), réduite à `thumbs_width` (240 px), en JPEG.
+- **HDR.** PQ ou HLG, déclaré dans la piste ou trouvé dans l'image clé elle-même
+  (les remux le laissent souvent hors de la piste) : passage en SDR (zscale et
+  tonemap hable). Le résultat de la détection est gardé avec l'index.
+- **Même lecteur que la synchro.** `mkvindex.RangeReader` : une connexion
+  persistante, le plafond de débit partagé avec les jobs de synchro (même hôte,
+  même plafond), et aucune reprise : un 429, un refus ou une coupure arrête les
+  miniatures de la vidéo pour 30 s, puis 60 s, jusqu'à 15 min ; une réussite
+  remet le délai à zéro. Pendant un job de synchro, seules les miniatures déjà en
+  cache sont servies (`busy` sinon).
+- **Une extraction à la fois.** Une demande qui n'est plus la dernière quand
+  vient son tour est abandonnée sans aucune lecture (`cancelled`) ; l'UI
+  l'annule aussi quand le curseur quitte la barre ou que le lecteur charge.
+- **Cache disque** par vidéo et position de la grille (`data/thumbs/`),
+  `thumbs_cache_max_bytes` (200 Mio) : les plus anciens partent d'abord
+  (jusqu'à 80 %).
+- **Budget** de requêtes par vidéo, index compris (l'UI le choisit, 300 par
+  défaut, `thumbs_budget_cap` 2000 au plus). Au-delà : `budget`, seules les
+  miniatures en cache restent.
+- **Torrents** (lien du streaming server `/<infohash>/<fichier>`) : refusés
+  (`disabled`) sauf si l'UI les autorise (réglage désactivé par défaut).
+
+Mesures du 9 décembre 2026 sur Real-Debrid (preuve de concept,
+`tests/thumb_poc.py`, rapports dans `data/thumb-poc/`), 10 miniatures par cas :
+WEB-DL 1080p MKV 1 requête, 0,22 à 0,31 s ; MP4 1080p 1 requête de 37 à
+132 Ko, 0,20 à 0,27 s ; remux 4K HDR 1 requête, 0,31 à 0,45 s. Avec un ffmpeg
+par miniature : 5 à 6 requêtes, 4 à 48 Mo, 0,8 à 1,6 s. Aucun refus de
+Real-Debrid.
 
 ## Installation et lancement (Windows)
 
@@ -320,7 +377,7 @@ Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` éga
 `127.0.0.1:<port>` ou `localhost:<port>`. Sinon : 403.
 
 - `GET /health` renvoie `{ok, version, apiVersion, missing, defaultMode, running}`.
-  `apiVersion` (4) change quand l'API change de façon incompatible : l'UI le
+  `apiVersion` (5) change quand l'API change de façon incompatible : l'UI le
   compare au sien et prévient par un toast en cas d'écart.
 - `POST /sync` avec
   ```json
@@ -353,6 +410,18 @@ Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` éga
   `tested`, `limit`, `candidates` (scores), `requests`, et `result.srtUrl` la
   version corrigée (`null` si le gagnant est gardé tel quel). Un seul à la fois
   par vidéo.
+- `POST /thumbs/prepare` avec `{video, budget?, allowTorrent?}` : index de la
+  vidéo pour les miniatures (cache disque, sinon lu tout de suite). Renvoie
+  `{status: "ready", kind, durationMs, keyframes, cached, requests, bytes, ms}`
+  ou `{status, reason, retryInS?}` (`unsupported`, `disabled`, `refused`,
+  `budget`, `busy`).
+- `POST /thumbs/frame` avec `{video, positionMs, gridMs, token, budget?,
+  allowTorrent?}` : la miniature de la position arrondie à la grille. Renvoie
+  `{status: "ok", image (data:image/jpeg;base64,...), source: "cache" |
+  "extracted", positionMs, keyframeMs?, requests, bytes, ms}` ou `{status,
+  reason?, retryInS?}` (`cancelled`, `busy`, `unsupported`, `disabled`,
+  `refused`, `budget`, `error`).
+- `POST /thumbs/cancel` avec `{token?}` : la demande en attente ne sera pas lue.
 - `POST /ui-log` avec `{"events": [{event, jobId?, at, details}]}` : événements
   de synchro de l'UI (voir `src/custom/autosync/uiLog.ts`), écrits dans le
   journal du service (logger `autosync.ui`) pour diagnostiquer un problème à
@@ -373,6 +442,9 @@ Chaque requête doit porter un `Origin` de la liste autorisée et un `Host` éga
 - Limites : taille de la requête et du sous-titre (`max_subtitle_bytes`, 5 Mio),
   jobs simultanés (`max_concurrent_jobs`, 2), jobs en attente (`max_queued_jobs`, 8),
   et un timeout sur chaque étape externe.
+- `/thumbs/*` : mêmes contrôles d'Origin et de Host, même validation de l'URL
+  vidéo que `/sync`, corps limité à 16 Kio, ffmpeg et ffprobe en local
+  seulement (`-protocol_whitelist pipe`, image passée par l'entrée standard).
 - `/ui-log` : mêmes contrôles d'Origin et de Host, corps limité à 32 Kio,
   50 événements par requête, 600 par minute. Seuls les noms d'événements connus
   sont écrits, avec au plus 12 champs de valeurs simples (chaînes de 200
@@ -399,6 +471,11 @@ Réglages de lecture : `auto_full_max_bytes` (8 Go), `cut_search_max_bytes`
 Calage progressif : `progressive_window_s` (60), `progressive_spacing_s` (360),
 `first_max_shift_s` (600), `interim_horizon_s` (600),
 `interim_min_interval_s` (30).
+
+Miniatures : `thumbs_width` (240), `thumbs_cache_max_bytes` (200 Mio),
+`thumbs_budget_default` (300, si l'UI n'en donne pas), `thumbs_budget_cap`
+(2000), `thumbs_backoff_s` (30), `thumbs_backoff_max_s` (900),
+`thumbs_timeout_decode_s` (20).
 
 Meilleur FR : `best_max_candidates` (5, si l'UI n'en demande pas),
 `best_max_candidates_cap` (10), `best_early_match` (0,8), `best_recall_ok`
@@ -481,6 +558,18 @@ rien téléchargé ; clic sur le MP4 (ffmpeg) : aucune lecture de la vidéo pour
 second candidat ; après un changement de source (`switch`) : non lancé en
 repli audio (`test_audio.mkv`, rien téléchargé), lancé sur le MP4 ; seconde
 recherche : tout vient du cache.
+
+```powershell
+.venv\Scripts\python tests\run_thumb_cases.py
+```
+
+Miniatures sur des fichiers servis en HTTP : index MKV lu une fois et partagé
+avec la synchro (pistes de sous-titres et vidéo), une requête par miniature,
+lecture bornée par l'image clé suivante, cache sans requête, index relu depuis
+le disque après un redémarrage ; MP4 lu exactement ; MPEG-TS sans index : une
+seule lecture puis plus rien ; budget ; demande dépassée abandonnée sans
+lecture ; 429 : arrêt immédiat puis pause sans requête ; HDR PQ trouvé dans
+l'image clé ; cache trop gros purgé ; liens torrent reconnus.
 
 Repli audio (Windows uniquement, voix System.Speech). Le premier crée
 `test_audio.mkv` sans sous-titres, avec deux pistes audio : 0 rus par défaut (voix

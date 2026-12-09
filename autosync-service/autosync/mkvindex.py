@@ -21,6 +21,8 @@ import http.client
 import json
 import logging
 import re
+import struct
+import threading
 import time
 import urllib.parse
 import zlib
@@ -39,12 +41,15 @@ ENCODINGS, ENCODING, COMPRESSION, COMP_ALGO, COMP_SETTINGS = 0x6D80, 0x6240, 0x5
 ENC_SCOPE = 0x5032
 CUES, POINT, TIME, POS, TRACK, CLUSTERPOS, RELPOS, CUEDUR = 0x1C53BB6B, 0xBB, 0xB3, 0xB7, 0xF7, 0xF1, 0xF0, 0xB2
 SIMPLEBLOCK, BLOCKGROUP, BLOCK, BLOCKDUR = 0xA3, 0xA0, 0xA1, 0x9B
+DURATION, VIDEO, PIXW, PIXH, COLOUR, TRANSFER = 0x4489, 0xE0, 0xB0, 0xBA, 0x55B0, 0x55BA
 
 TEXT_CODECS = {"S_TEXT/UTF8": "subrip", "S_TEXT/ASS": "ass", "S_TEXT/SSA": "ass", "S_TEXT/WEBVTT": "webvtt",
                "S_TEXT/ASCII": "subrip"}
 FFPROBE_CODECS = {"subrip": "subrip", "srt": "subrip", "ass": "ass", "ssa": "ass", "webvtt": "webvtt",
                   "text": "subrip"}
-INDEX_FORMAT = 1
+# 2: the video track (key frames, TrackEntry, EBML header) for the seek-bar
+# thumbnails (thumbs.py). A format 1 cache is read again once.
+INDEX_FORMAT = 2
 BLOCK_READ = 1024
 MAX_HEADER = 12  # cluster ID (4) + size (up to 8)
 MIN_HEADER = 5
@@ -77,6 +82,10 @@ class ReadCounters:
         return self.seconds / self.requests if self.requests else None
 
 
+_SHARED_LOCK = threading.Lock()
+_SHARED_LAST: dict[str, float] = {}
+
+
 class RangeReader:
     """Byte ranges of one remote file over a single persistent connection."""
 
@@ -88,6 +97,7 @@ class RangeReader:
         self._last = 0.0
         self._url = url
         self._resolved = False
+        self.size: int | None = None  # whole file, from Content-Range
 
     def close(self) -> None:
         if self._conn is not None:
@@ -102,10 +112,17 @@ class RangeReader:
         self._host = parts.netloc
 
     def _throttle(self, size: int) -> None:
+        """Rate cap, shared by every reader of the same host (sync jobs and
+        thumbnails together never go over it)."""
         if not self.capped:
             return
         interval = max(1.0 / self.settings.index_max_requests_per_s, size / self.settings.index_max_bytes_per_s)
-        wait = self._last + interval - time.monotonic()
+        host = urllib.parse.urlsplit(self._url).hostname or ""
+        with _SHARED_LOCK:
+            last = max(self._last, _SHARED_LAST.get(host, 0.0))
+            start = max(time.monotonic(), last + interval)
+            _SHARED_LAST[host] = start
+        wait = start - time.monotonic()
         if wait > 0:
             time.sleep(wait)
 
@@ -160,9 +177,11 @@ class RangeReader:
             if resp.status != 206:
                 # 200 is the whole file: never read it. 403/416/...: a refusal.
                 raise ReadRefused(f"status {resp.status} for a range request")
-            match = re.match(r"bytes (\d+)-(\d+)/", resp.getheader("Content-Range") or "")
+            match = re.match(r"bytes (\d+)-(\d+)/(\d+|\*)", resp.getheader("Content-Range") or "")
             if not match or int(match.group(1)) != start:
                 raise ReadRefused(f"unexpected Content-Range {resp.getheader('Content-Range')}")
+            if match.group(3).isdigit():
+                self.size = int(match.group(3))
             data = resp.read(length)
             if resp.length:
                 # The server sent more than asked: stop the transfer rather than read the rest.
@@ -258,6 +277,10 @@ class MkvIndex:
     tracks: list[TrackIndex]
     index_bytes: int
     index_requests: int
+    # Video track for the thumbnails: {"number", "codec", "entry" (TrackEntry
+    # payload, hex), "ebml" (EBML header, hex), "width", "height", "transfer",
+    # "durationMs", "points": [[time, cluster offset, relative position or None]]}.
+    video: dict | None = None
 
     def track_for(self, sub_index: int, codec: str) -> TrackIndex | None:
         for track in self.tracks:
@@ -309,15 +332,18 @@ def read_index(reader, max_cues_bytes: int) -> MkvIndex:
     if CUES not in positions or TRACKS not in positions:
         raise NotIndexed("no Cues in the SeekHead")
 
-    scale = 1_000_000
+    scale, duration = 1_000_000, None
     if INFO in positions:
         _, info = _read_element(reader, positions[INFO], 1 << 20)
         for eid, d, s in _elements(info):
             if eid == SCALE:
                 scale = _uint(info, d, s)
+            elif eid == DURATION and s in (4, 8):
+                duration = struct.unpack(">f" if s == 4 else ">d", info[d:d + s])[0]
 
     _, tracks_buf = _read_element(reader, positions[TRACKS], 4 << 20)
     tracks: dict[int, TrackIndex] = {}
+    video: dict | None = None
     order = 0
     for eid, d, s in _elements(tracks_buf):
         if eid != ENTRY:
@@ -332,6 +358,10 @@ def read_index(reader, max_cues_bytes: int) -> MkvIndex:
                 codec = tracks_buf[fd:fd + fs].decode(errors="replace").rstrip("\0")
             elif fid == ENCODINGS:
                 encoding = _encoding(tracks_buf, fd, fs)
+        if kind == 1 and video is None:
+            video = _video_entry(tracks_buf, d, s, number, codec)
+            video["ebml"] = head[:hdata + hsize].hex()
+            continue
         if kind != 0x11:
             continue
         if codec in TEXT_CODECS and encoding is not None:
@@ -360,10 +390,35 @@ def read_index(reader, max_cues_bytes: int) -> MkvIndex:
                 track = tracks.get(number)
                 if track is not None and cluster is not None and rel is not None:
                     track.points.append([cue_time, duration, cluster, rel])
+                elif video is not None and number == video["number"] and cluster is not None:
+                    video["points"].append([cue_time, cluster, rel])
     for track in tracks.values():
         track.points.sort()
+    if video is not None:
+        video["points"].sort(key=lambda p: p[0])
+        video["durationMs"] = int(duration * scale / 1e6) if duration else None
+        if not video["points"]:
+            video = None
     return MkvIndex(INDEX_FORMAT, segment_start, scale, sorted(tracks.values(), key=lambda t: t.order),
-                    reader.counters.bytes - before[1], reader.counters.requests - before[0])
+                    reader.counters.bytes - before[1], reader.counters.requests - before[0], video)
+
+
+def _video_entry(buf: bytes, start: int, size: int, number: int | None, codec: str) -> dict:
+    video = {"number": number, "codec": codec, "entry": buf[start:start + size].hex(), "width": None,
+             "height": None, "transfer": None, "points": []}
+    for fid, fd, fs in _elements(buf, start, start + size):
+        if fid != VIDEO:
+            continue
+        for vid, vd, vs in _elements(buf, fd, fd + fs):
+            if vid == PIXW:
+                video["width"] = _uint(buf, vd, vs)
+            elif vid == PIXH:
+                video["height"] = _uint(buf, vd, vs)
+            elif vid == COLOUR:
+                for cid, cd, cs in _elements(buf, vd, vd + vs):
+                    if cid == TRANSFER:
+                        video["transfer"] = _uint(buf, cd, cs)
+    return video
 
 
 def _encoding(buf: bytes, start: int, size: int) -> list | None:

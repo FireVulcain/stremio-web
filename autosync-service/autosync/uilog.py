@@ -47,6 +47,15 @@ EVENTS = frozenset({
     "source-loaded",       # the new source plays: position asked and reached
     "source-failed",       # the new source failed: error code
     "source-subtitles",    # subtitle after the change: Meilleur FR relaunched, prompt shown, resync
+    "thumbs-index",        # thumbnails: index ready (cached or read: requests, bytes) or not available
+    "thumb-requested",     # thumbnail asked after the cursor stopped: grid position
+    "thumb-cache",         # served from the cache (memory of the page or disk of the service)
+    "thumb-extracted",     # key frame read and decoded: requests, bytes, time
+    "thumb-cancelled",     # the cursor moved on, or left the bar
+    "thumb-paused",        # the player is loading (buffering): no thumbnail meanwhile
+    "thumb-refused",       # the server refused or cut: pause, retry delay
+    "thumb-budget",        # request budget of the video reached: cached thumbnails only
+    "thumb-unavailable",   # no thumbnail for this video: no index, torrent, service...
 })
 
 JOB_ID = re.compile(r"^[0-9a-f]{8,32}$")

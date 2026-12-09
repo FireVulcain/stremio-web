@@ -128,7 +128,7 @@ export class ServiceError extends Error {}
 
 // Contract with the service (routes, payloads, job fields): must match
 // API_VERSION in autosync-service/autosync/config.py.
-export const SERVICE_API_VERSION = 4;
+export const SERVICE_API_VERSION = 5;
 
 export type Health = {
     up: boolean,
@@ -306,3 +306,55 @@ export const candidateFromTrack = (track: TrackLike): CandidateSubtitle | null =
     const url = [track.fallbackUrl, track.url].find((value) => typeof value === 'string' && /^https?:\/\//i.test(value));
     return url ? { url, name } : null;
 };
+
+// Seek-bar thumbnails (src/custom/thumbs, service thumbs.py).
+export type ThumbStatus = 'ok' | 'cancelled' | 'busy' | 'unsupported' | 'disabled' | 'refused' | 'budget' | 'error';
+
+export type ThumbPayload = {
+    video: VideoTarget,
+    budget: number,
+    allowTorrent: boolean,
+};
+
+export type ThumbPrepare = {
+    status: 'ready' | ThumbStatus,
+    kind?: 'mkv' | 'mp4',
+    durationMs?: number | null,
+    keyframes?: number,
+    cached?: boolean,
+    requests?: number,
+    bytes?: number,
+    ms?: number,
+    reason?: string,
+    retryInS?: number,
+};
+
+export type ThumbFrame = {
+    status: ThumbStatus,
+    image?: string,
+    source?: 'cache' | 'extracted',
+    positionMs?: number,
+    keyframeMs?: number,
+    requests?: number,
+    bytes?: number,
+    ms?: number,
+    reason?: string,
+    retryInS?: number,
+};
+
+const post = <T>(base: string, path: string, body: unknown, signal?: AbortSignal) => request<T>(base, path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+}, signal);
+
+export const prepareThumbs = (base: string, payload: ThumbPayload, signal?: AbortSignal) => (
+    post<ThumbPrepare>(base, '/thumbs/prepare', payload, signal)
+);
+
+export const fetchThumb = (base: string, payload: ThumbPayload & { positionMs: number, gridMs: number, token: string },
+    signal?: AbortSignal) => post<ThumbFrame>(base, '/thumbs/frame', payload, signal);
+
+export const cancelThumbs = (base: string, token?: string) => (
+    post<{ ok: boolean }>(base, '/thumbs/cancel', token ? { token } : {}).catch(() => undefined)
+);

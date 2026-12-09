@@ -12,10 +12,11 @@ const { Button, Slider } = require('stremio/components');
 const formatTime = require('./formatTime');
 const { default: TimeLabel } = require('./TimeLabel');
 const styles = require('./styles');
+const { SeekThumbnail } = require('stremio/custom/thumbs'); // fork: seek-bar thumbnails, see CUSTOM.md
 
 const formatLiveDelay = (delay) => `−${formatTime(Math.max(0, delay)).replace(/^00:/, '').replace(/^0(?=\d:)/, '')}`;
 
-const SeekBar = ({ className, time, duration, buffered, onSeekRequested, onPlayRequested, introOutro, playbackSpeed, live, liveTiming, seekable, paused, buffering }) => {
+const SeekBar = ({ className, time, duration, buffered, onSeekRequested, onPlayRequested, introOutro, playbackSpeed, live, liveTiming, seekable, paused, buffering, seekThumbnails }) => { // fork: seekThumbnails, see CUSTOM.md
     const { t } = useTranslation();
     const minimum = live && seekable ? liveTiming.start : 0;
     const maximum = live ? seekable ? liveTiming.end : 100 : duration;
@@ -115,6 +116,7 @@ const SeekBar = ({ className, time, duration, buffered, onSeekRequested, onPlayR
                     hover !== null && seekTime === null && !disabled ?
                         ReactDOM.createPortal(
                             <div className={styles['seek-tooltip']} style={{ left: `${hover.x}px`, top: `${hover.y}px` }}>
+                                {!live ? <SeekThumbnail controller={seekThumbnails} time={hover.time} /> : null /* fork: seek-bar thumbnails, see CUSTOM.md */}
                                 {live ? maximum - hover.time <= liveTiming.tolerance ? t('PLAYER_LIVE') : formatLiveDelay(maximum - hover.time) : formatTime(hover.time)}
                             </div>,
                             document.body
@@ -151,7 +153,8 @@ SeekBar.propTypes = {
     liveTiming: PropTypes.shape({ start: PropTypes.number, end: PropTypes.number, tolerance: PropTypes.number }),
     seekable: PropTypes.bool,
     paused: PropTypes.bool,
-    buffering: PropTypes.bool
+    buffering: PropTypes.bool,
+    seekThumbnails: PropTypes.object, // fork: seek-bar thumbnails, see CUSTOM.md
 };
 
 module.exports = SeekBar;

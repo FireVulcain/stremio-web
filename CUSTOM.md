@@ -20,6 +20,7 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
 - `tests/autosyncSession.test.js` : partiel puis final (voir `syncSession.ts`).
 - `tests/autosyncBest.test.js` : Meilleur FR, choix et ordre des candidats FR, déclenchement automatique (voir `bestFr.ts`).
 - `tests/autosyncSources.test.js` : tiroir des sources, repérage des sources, marqueurs Real-Debrid, titre sans URL, changement de source en cours, sous-titre équivalent (voir `sourceSwitch.ts`).
+- `tests/autosyncThumbs.test.js` : miniatures de la barre de lecture, grille, mémoire de la page, torrents, quand demander une miniature, réglages (voir `thumbLogic.ts`).
 - `tests/autosyncUiLog.test.js` : journal des événements de l'UI (voir `uiLog.ts`).
 - `tests/autosyncPerso.test.js` : vitesse (pas, bornes, arrondi, format, raccourcis du menu, vitesse de départ), réglages perso et choix de la piste audio, dont une piste russe étiquetée « und » au titre en cyrillique (voir `src/custom/perso/`).
 - `autosync-service/` : service Python local (ffmpeg + alass). Voir son README.
@@ -35,10 +36,15 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
   - `syncSession.ts` : la logique, sans React, de ce qui est ajouté, sélectionné et listé (le final remplace toujours le partiel, un partiel arrivé après la fin du job est ignoré). Testée par `tests/autosyncSession.test.js` (le test transpile le TypeScript avec le `typescript` du projet, sans config jest).
   - `AlassSync.tsx`, `AlassSync.less` : bouton « Meilleur FR » (plein, sur sa ligne), puis bouton "Synchro auto (alass)" et sélecteur de mode.
   - `client.ts` : appels au service (`/health` avec contrôle de `apiVersion`, `/sync`, `/jobs`, `/jobs/<id>/position`, `/best`, `/ui-log`), lecture du sous-titre candidat.
-  - `uiLog.ts` : journal des événements de synchro de l'UI (clic, partiel reçu/appliqué/ignoré, final reçu/appliqué/non sélectionné, piste sélectionnée, choix manuel, saut pendant le calcul, erreur, annulation), avec l'id du job et l'heure, plus l'événement perso `audio-selected` (piste audio choisie), ceux de Meilleur FR (`best-start`, `best-skipped`, `best-candidate`, `best-chosen`, `best-error`) et ceux du tiroir des sources (`sources-open`, `source-chosen`, `source-loaded`, `source-failed`, `source-subtitles`). Envoyé par lots (500 ms ou 20 événements) à `POST /ui-log`, que le service écrit dans `service.log`. Jamais d'URL ni de texte de sous-titre : des types, des nombres et nos propres messages, URL masquées. Un échec d'envoi est ignoré.
+  - `uiLog.ts` : journal des événements de synchro de l'UI (clic, partiel reçu/appliqué/ignoré, final reçu/appliqué/non sélectionné, piste sélectionnée, choix manuel, saut pendant le calcul, erreur, annulation), avec l'id du job et l'heure, plus l'événement perso `audio-selected` (piste audio choisie), ceux de Meilleur FR (`best-start`, `best-skipped`, `best-candidate`, `best-chosen`, `best-error`) ceux du tiroir des sources (`sources-open`, `source-chosen`, `source-loaded`, `source-failed`, `source-subtitles`) et ceux des miniatures (`thumbs-index`, `thumb-requested`, `thumb-cache`, `thumb-extracted`, `thumb-cancelled`, `thumb-paused`, `thumb-refused`, `thumb-budget`, `thumb-unavailable`). Envoyé par lots (500 ms ou 20 événements) à `POST /ui-log`, que le service écrit dans `service.log`. Jamais d'URL ni de texte de sous-titre : des types, des nombres et nos propres messages, URL masquées. Un échec d'envoi est ignoré.
   - `srtTiming.ts` : compare les horodatages de chaque nouveau résultat à ceux du dernier appliqué (pas de rechargement s'ils sont identiques à 50 ms près).
   - `resolveVideo.ts` : recalcule l'URL réellement lue par le player (stremio-video ne l'expose pas).
   - `settings.ts` : URL du service, mode, `interimDelayMs`, `bestAuto` (Meilleur FR au chargement, oui) et `bestMax` (candidats testés, 5, 10 au plus), dans `localStorage` (clé `autosyncAlass`).
+- `src/custom/thumbs/` : miniatures de la barre de lecture (voir « Chantier miniatures »).
+  - `thumbLogic.ts` : sans React : position sur la grille, mémoire des miniatures de la page, torrents, quand une nouvelle miniature peut être demandée.
+  - `ThumbController.ts` : les miniatures d'une vidéo face au service : index demandé au chargement, une demande à la fois (la nouvelle annule l'ancienne), rien pendant le chargement du lecteur ni pendant la pause après un refus, journal.
+  - `useSeekThumbnails.ts` : le contrôleur de la vidéo en cours (`null` si les miniatures sont désactivées).
+  - `SeekThumbnail.tsx`, `SeekThumbnail.less` : l'aperçu dans l'infobulle de temps de la barre, demandé après `delayMs` d'arrêt du curseur, emplacement d'attente pendant l'extraction.
 - `src/custom/sources/` : tiroir des sources du lecteur (voir « Chantier tiroir des sources »).
   - `sourceSwitch.ts` : sans React : quelle source est laquelle (URL, sinon torrent et fichier), cache Real-Debrid d'après les marqueurs des addons (`[RD+]`, `[RD download]`, `⚡`, `⏳`...), titre d'une ligne sans URL pour le journal, et le changement de source en cours (`switchStore` : position, vitesse, zoom, sous-titre), gardé hors de React parce que le lecteur se recharge au changement de route.
   - `useSources.ts` : liste des sources (modèle MetaDetails du core, comme la page de l'épisode, relu tel quel s'il est déjà chargé pour cette vidéo, jamais déchargé ici), sélection, position de reprise, fin du changement, échec.
@@ -49,8 +55,8 @@ La branche `autosync` est rebasée chaque jour sur `upstream/development`.
   - `usePersoSpeedKeys.ts` : raccourci `persoSpeed` (S et [ = -0,1, D et ] = +0,1) et état de l'indicateur (2 s).
   - `SpeedOsd.tsx`, `SpeedOsd.less` : indicateur « Vitesse 1,5x ».
   - `SpeedMenu.tsx`, `SpeedMenu.less` : menu vitesse, mêmes props que celui d'upstream. De haut en bas : la vitesse entre deux boutons − et + (±0,1, dans le style du `Stepper` du menu sous-titres), le curseur (0,5 à 3, pas de 0,1), une ligne 1x, 1,25x, 1,5x, 2x et « Défaut 1,4x » (vitesse de départ relevée, mise en avant quand elle est active, absente tant qu'elle n'est pas connue).
-  - `settings.ts` : zoom par défaut (`contain`, `cover`, `fill` ; `cover` par défaut) et règles audio (choix automatique, langues exclues, langues préférées, marqueurs de doublage russe) dans `localStorage` (clé `autosyncPerso`).
-  - `PersoSettings.tsx`, `PersoSettings.less` : groupe « Autosync / perso » de Paramètres > Lecteur (zoom par défaut, vitesse de départ relevée, Meilleur FR automatique et nombre de candidats, piste audio automatique et ses trois listes).
+  - `settings.ts` : zoom par défaut (`contain`, `cover`, `fill` ; `cover` par défaut), miniatures (activées, 300 ms, grille de 20 s, 300 requêtes par vidéo, torrents non) et règles audio (choix automatique, langues exclues, langues préférées, marqueurs de doublage russe) dans `localStorage` (clé `autosyncPerso`).
+  - `PersoSettings.tsx`, `PersoSettings.less` : groupe « Autosync / perso » de Paramètres > Lecteur (zoom par défaut, vitesse de départ relevée, Meilleur FR automatique et nombre de candidats, piste audio automatique et ses trois listes, miniatures et leurs quatre réglages).
   - `audioSelect.ts` : choix de la piste audio, sans React (voir « Chantier perso 2 »).
   - `usePersoAudio.ts` : applique ce choix à chaque chargement, une fois, après celui de Stremio.
   - `persoLog.ts` : le journal de l'UI (`uiLog.ts`) pour les événements perso.
@@ -123,6 +129,31 @@ Commentaire `fork: sources drawer, see CUSTOM.md`.
 3. Bouton « Sources » (icône `channels-outline`) juste avant le bouton du zoom,
    seulement si `onToggleSources` est donné.
 4. `propTypes` : `onToggleSources: PropTypes.func,`
+
+### Miniatures de la barre de lecture (8 lignes)
+
+Commentaire `fork: seek-bar thumbnails, see CUSTOM.md`.
+
+`src/routes/Player/Player.js` :
+
+1. Import, après celui du tiroir des sources :
+   `const { useSeekThumbnails } = require('stremio/custom/thumbs');`
+2. Juste avant `useSources(...)` :
+   `const seekThumbnails = useSeekThumbnails({ player, video, streamingServer });`
+3. `<ControlBar ... seekThumbnails={isEpg ? null : seekThumbnails} />`
+
+`src/routes/Player/ControlBar/ControlBar.js` :
+
+4. Prop `seekThumbnails` dans la déstructuration, passée à `<SeekBar seekThumbnails={seekThumbnails} />`,
+   et `seekThumbnails: PropTypes.object` dans les `propTypes` (3 lignes).
+
+`src/routes/Player/ControlBar/SeekBar/SeekBar.js` :
+
+5. Import : `const { SeekThumbnail } = require('stremio/custom/thumbs');`
+6. Prop `seekThumbnails` dans la déstructuration.
+7. Première ligne de l'infobulle de temps (`seek-tooltip`) :
+   `{!live ? <SeekThumbnail controller={seekThumbnails} time={hover.time} /> : null}`
+8. `propTypes` : `seekThumbnails: PropTypes.object,`
 
 ### `src/routes/Settings/Player/Player.tsx` (2 lignes)
 
@@ -547,3 +578,70 @@ langue. Journal UI.
 
 2026-12-09 : tests (jest, service), build et service de dev ; test dans la
 coquille à faire.
+
+## Chantier miniatures (décembre 2026)
+
+### Demandé
+
+Aperçu de l'image au survol de la barre de lecture, extrait par le service
+local avec ffmpeg depuis l'URL du flux calculée par le fork, sans thumbfast
+(la coquille ne charge pas les scripts mpv), sans API ni jeton Real-Debrid.
+Étape 1 : preuve de concept et mesures sur 3 cas réels (validée). Étape 2 :
+lecture ciblée uniquement (MKV avec sommaire, MP4 H.264/HEVC), pas de
+miniature sans index ni de repli ffmpeg, index partagé avec la synchro et
+préchargé au chargement de la vidéo, lecture de l'image clé bornée par la
+suivante, 300 ms d'arrêt du curseur, grille de 20 s, cache disque plafonné,
+une extraction à la fois avec annulation, pause pendant le chargement du
+lecteur, arrêt sur refus avec backoff, budget par vidéo, torrents désactivés par
+défaut, HDR vers SDR, réglage on/off, journal sans URL.
+
+### Comment
+
+- **Service** (`autosync-service/autosync/thumbs.py`, `mp4index.py`, voir son
+  README, « Miniatures de la barre de lecture ») : index lu une fois (sommaire
+  Matroska partagé avec la synchro, `moov` du MP4), puis une requête par
+  miniature, l'image clé seule, décodée en local et réduite à 240 px.
+  `/thumbs/prepare`, `/thumbs/frame`, `/thumbs/cancel`. API 5.
+- **Lecture bornée.** MKV : le plus petit de 1,5 fois la plus grosse image clé
+  déjà vue et de la distance jusqu'à l'image clé suivante du sommaire. La borne
+  seule lirait toute la vidéo entre deux images clés (environ 8 Mo sur le remux
+  4K d'après son débit moyen, 0,9 s entre deux images clés à 9 Mo/s, pour des
+  images clés de 0,4 à 1 Mo) : elle sert de plafond, pas de taille.
+- **UI.** `useSeekThumbnails` crée un contrôleur par vidéo si les miniatures
+  sont activées, demande l'index quand la vidéo est chargée et suspend tout
+  pendant le chargement du lecteur (`buffering` : la demande en cours est
+  annulée, `thumb-paused`). `SeekThumbnail`, dans l'infobulle de temps de la
+  barre : une miniature déjà vue s'affiche tout de suite ; sinon, elle n'est
+  demandée qu'après `thumbsDelayMs` sans que la position de la grille change, et
+  un emplacement d'attente (l'ancienne image floutée, un reflet animé) la
+  remplace en attendant. Quand le curseur quitte la barre, la demande en cours
+  est annulée côté UI et côté service.
+- **Sans miniature** (fichier sans index, torrent sans autorisation, service
+  absent ou incompatible) : l'infobulle montre le temps seul, comme avant.
+  Budget atteint ou pause après un refus : seules les miniatures déjà vues
+  s'affichent.
+- **Réglages** (Paramètres > Lecteur > Autosync / perso) : miniatures oui/non,
+  arrêt du curseur (300 ms), grille (20 s), requêtes par vidéo (300), torrents
+  (non). Pris en compte à la vidéo suivante.
+- **Journal.** `thumbs-index` (format, images clés, cache ou requêtes, octets,
+  durée), `thumb-requested`, `thumb-cache` (page ou disque),
+  `thumb-extracted` (requêtes, octets, durée), `thumb-cancelled` (curseur
+  parti, déplacé, chargement du lecteur, ou abandon par le service),
+  `thumb-paused`, `thumb-refused` (raison, délai), `thumb-budget`,
+  `thumb-unavailable` (raison). Jamais d'URL.
+
+### Limites connues
+
+- Pas de miniature pour un MKV sans sommaire, un AVI, un MPEG-TS, ni un MP4 dans
+  un autre codec que H.264 ou HEVC.
+- La miniature est celle de l'image clé la plus proche de la position de la
+  grille (à moins d'une seconde sur les MKV mesurés, quelques secondes sur un
+  MP4 aux images clés espacées).
+- Pendant un job de synchro ou de Meilleur FR, seules les miniatures déjà en
+  cache sur le disque sont servies.
+- Le service doit être en API 5 (`update-service.ps1`).
+
+### État
+
+2026-12-09 : étape 1 validée ; étape 2 codée, tests (jest, service), build et
+service de dev ; test dans la coquille à faire.

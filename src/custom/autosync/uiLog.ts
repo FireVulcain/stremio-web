@@ -17,7 +17,12 @@ export type UiEventName =
     'best-start' | 'best-skipped' | 'best-candidate' | 'best-chosen' | 'best-error' |
     // Sources drawer (src/custom/sources): opened, source chosen (no URL), loaded or
     // failed, and what is done for the subtitle after the change.
-    'sources-open' | 'source-chosen' | 'source-loaded' | 'source-failed' | 'source-subtitles';
+    'sources-open' | 'source-chosen' | 'source-loaded' | 'source-failed' | 'source-subtitles' |
+    // Seek-bar thumbnails (src/custom/thumbs): index ready or not, thumbnail asked,
+    // served from the cache, extracted (requests, bytes, time), cancelled, paused
+    // (buffering), refused by the server, budget reached, unavailable.
+    'thumbs-index' | 'thumb-requested' | 'thumb-cache' | 'thumb-extracted' | 'thumb-cancelled' |
+    'thumb-paused' | 'thumb-refused' | 'thumb-budget' | 'thumb-unavailable';
 
 export type UiDetails = Record<string, string | number | boolean | null | undefined>;
 

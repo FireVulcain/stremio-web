@@ -41,6 +41,7 @@ const { default: useAudio } = require('./useAudio');
 const { default: useSubtitles } = require('./useSubtitles');
 const { useAlassSync } = require('stremio/custom/autosync'); // fork: alass sync, see CUSTOM.md
 const { useSources, SourcesLayer } = require('stremio/custom/sources'); // fork: sources drawer, see CUSTOM.md
+const { useSeekThumbnails } = require('stremio/custom/thumbs'); // fork: seek-bar thumbnails, see CUSTOM.md
 const { usePersoVideo, usePersoAudio, usePersoSpeedKeys, SpeedOsd } = require('stremio/custom/perso'); // fork: perso, see CUSTOM.md
 const styles = require('./styles');
 const Video = require('./Video');
@@ -241,6 +242,7 @@ const Player = () => {
         openLiveSyncMenu,
     });
     const subtitlesMenuProps = useAlassSync({ player, video, streamingServer, menuProps: baseSubtitlesMenuProps }); // fork: alass sync, see CUSTOM.md
+    const seekThumbnails = useSeekThumbnails({ player, video, streamingServer }); // fork: seek-bar thumbnails, see CUSTOM.md
     const sources = useSources({ open: sourcesOpen, close: closeSources, player, video, urlParams, alass: subtitlesMenuProps.alassSync, streamStateChanged }); // fork: sources drawer, see CUSTOM.md
 
     const playingOnExternalDevice = React.useRef(false);
@@ -1203,6 +1205,7 @@ const Player = () => {
                 onToggleStatisticsMenu={toggleStatisticsMenu}
                 onToggleSideDrawer={toggleSideDrawer}
                 onToggleSources={isEpg ? undefined : toggleSources} // fork: sources drawer, see CUSTOM.md
+                seekThumbnails={isEpg ? null : seekThumbnails} // fork: seek-bar thumbnails, see CUSTOM.md
                 buttonsMenuOpen={buttonsMenuOpen}
                 onToggleButtonsMenu={toggleButtonsMenu}
                 onMouseDown={onBarMouseDown}

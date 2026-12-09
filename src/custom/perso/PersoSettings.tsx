@@ -10,6 +10,15 @@ import { formatSpeed, readDefaultSpeed, sessionStore } from './speed';
 import { BEST_MAX_LIMIT, loadSettings as loadAlassSettings, saveBestSettings } from '../autosync/settings';
 import styles from './PersoSettings.less';
 
+// Seek-bar thumbnails (src/custom/thumbs): choices of the menus.
+const THUMBS_DELAYS = [150, 200, 300, 500, 800, 1000];
+const THUMBS_GRIDS = [5, 10, 15, 20, 30, 60];
+const THUMBS_BUDGETS = [50, 100, 200, 300, 500, 1000];
+
+const withValue = (choices: number[], value: number) => (
+    choices.includes(value) ? choices : [...choices, value].sort((a, b) => a - b)
+);
+
 type ListKey = 'audioBlacklist' | 'audioPreferred' | 'audioMarkers';
 
 type ListFieldProps = {
@@ -99,6 +108,31 @@ const PersoSettings = () => {
         onClick: () => update({ audioAuto: !settings.audioAuto }),
     }), [settings.audioAuto, update]);
 
+    const thumbsToggle = useMemo(() => ({
+        checked: settings.thumbsEnabled,
+        onClick: () => update({ thumbsEnabled: !settings.thumbsEnabled }),
+    }), [settings.thumbsEnabled, update]);
+    const thumbsTorrentsToggle = useMemo(() => ({
+        checked: settings.thumbsTorrents,
+        onClick: () => update({ thumbsTorrents: !settings.thumbsTorrents }),
+    }), [settings.thumbsTorrents, update]);
+    const numberSelect = useCallback((choices: number[], value: number, unit: string,
+        save: (value: number) => void) => ({
+        options: withValue(choices, value).map((choice) => ({ value: String(choice), label: `${choice}${unit}` })),
+        value: String(value),
+        title: () => `${value}${unit}`,
+        onSelect: (picked: string) => {
+            const number = Number(picked);
+            if (Number.isInteger(number)) save(number);
+        },
+    }), []);
+    const thumbsDelaySelect = useMemo(() => numberSelect(THUMBS_DELAYS, settings.thumbsDelayMs, ' ms',
+        (value) => update({ thumbsDelayMs: value })), [numberSelect, settings.thumbsDelayMs, update]);
+    const thumbsGridSelect = useMemo(() => numberSelect(THUMBS_GRIDS, settings.thumbsGridS, ' s',
+        (value) => update({ thumbsGridS: value })), [numberSelect, settings.thumbsGridS, update]);
+    const thumbsBudgetSelect = useMemo(() => numberSelect(THUMBS_BUDGETS, settings.thumbsBudget, '',
+        (value) => update({ thumbsBudget: value })), [numberSelect, settings.thumbsBudget, update]);
+
     return (
         <Group title={'Autosync / perso'}>
             <Row
@@ -164,6 +198,44 @@ const PersoSettings = () => {
                 stackOnPhone={true}
             >
                 <ListField list={settings.audioMarkers} placeholder={'aucun'} label={'Marqueurs de doublage russe'} onSave={saveList.audioMarkers} />
+            </Row>
+            <Row
+                rowId={'persoThumbs'}
+                label={'Miniatures de la barre de lecture'}
+                description={'Aperçu de l\'image au survol de la barre. Lu à la demande par le service, une image clé à la fois, seulement pour les fichiers indexés (Matroska avec sommaire, MP4). Pris en compte à la vidéo suivante.'}
+            >
+                <Toggle aria-label={'Miniatures de la barre de lecture'} {...thumbsToggle} />
+            </Row>
+            <Row
+                rowId={'persoThumbsDelay'}
+                label={'Miniatures : arrêt du curseur'}
+                description={'Temps d\'arrêt du curseur sur la barre avant d\'aller chercher une miniature. Un balayage rapide ne déclenche rien.'}
+                control={'wide'}
+            >
+                <MultiselectMenu className={'multiselect'} portal={true} {...thumbsDelaySelect} />
+            </Row>
+            <Row
+                rowId={'persoThumbsGrid'}
+                label={'Miniatures : grille'}
+                description={'Les positions sont arrondies à cette grille : une miniature sert à tout l\'intervalle et se garde en cache.'}
+                control={'wide'}
+            >
+                <MultiselectMenu className={'multiselect'} portal={true} {...thumbsGridSelect} />
+            </Row>
+            <Row
+                rowId={'persoThumbsBudget'}
+                label={'Miniatures : requêtes par vidéo'}
+                description={'Au-delà, plus de nouvelles miniatures pour la vidéo (le service plafonne à 2000) ; celles déjà en cache restent affichées.'}
+                control={'wide'}
+            >
+                <MultiselectMenu className={'multiselect'} portal={true} {...thumbsBudgetSelect} />
+            </Row>
+            <Row
+                rowId={'persoThumbsTorrents'}
+                label={'Miniatures : torrents'}
+                description={'Aussi pour les torrents lus par le streaming server. Désactivé par défaut : chaque miniature lui fait télécharger des pièces, au détriment du préchargement de la vidéo en cours.'}
+            >
+                <Toggle aria-label={'Miniatures : torrents'} {...thumbsTorrentsToggle} />
             </Row>
         </Group>
     );

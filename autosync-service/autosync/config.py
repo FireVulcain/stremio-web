@@ -17,7 +17,7 @@ VERSION = "4"
 # Contract between the web UI and this service (routes, payloads, job fields).
 # Bumped on any incompatible change; the UI checks it in /health
 # (src/custom/autosync/client.ts, SERVICE_API_VERSION).
-API_VERSION = 4
+API_VERSION = 5
 
 # The service only ever listens on the loopback interface. This is not a setting.
 HOST = "127.0.0.1"
@@ -124,6 +124,18 @@ class Settings:
     best_download_interval_s: float = 1.0
     best_max_download_bytes: int = 20 * 1024 * 1024
     best_cache_days: int = 14
+
+    # Seek-bar thumbnails (thumbs.py): targeted read of one key frame (Matroska
+    # Cues, MP4 sample tables), same reader and rate cap as the sync. Disk cache
+    # (oldest removed first past the size), request budget per video (the UI may
+    # ask for less, never more than the cap), pause after a refusal.
+    thumbs_width: int = 240
+    thumbs_cache_max_bytes: int = 200 * 1024 * 1024
+    thumbs_budget_default: int = 300
+    thumbs_budget_cap: int = 2000
+    thumbs_backoff_s: float = 30.0
+    thumbs_backoff_max_s: float = 900.0
+    thumbs_timeout_decode_s: int = 20
 
     timeout_probe_s: int = 60
     timeout_window_s: int = 300

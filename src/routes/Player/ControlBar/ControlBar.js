@@ -47,6 +47,7 @@ const ControlBar = React.forwardRef(({
     onToggleSpeedMenu,
     onToggleSideDrawer,
     onToggleSources, // fork: sources drawer, see CUSTOM.md
+    seekThumbnails, // fork: seek-bar thumbnails, see CUSTOM.md
     onToggleOptionsMenu,
     shellCastSupported,
     onToggleCastDevicesMenu,
@@ -158,6 +159,7 @@ const ControlBar = React.forwardRef(({
                 onPlayRequested={onPlayRequested}
                 seekable={seekable}
                 buffering={buffering}
+                seekThumbnails={seekThumbnails} // fork: seek-bar thumbnails, see CUSTOM.md
             />
             <div className={styles['control-bar-buttons-container']}>
                 <Button className={classnames(styles['control-bar-button'], { 'disabled': typeof paused !== 'boolean' })} title={paused ? t('PLAYER_PLAY') : t('PLAYER_PAUSE')} tabIndex={-1} onMouseDown={onPlayPauseButtonMouseDown} onClick={onPlayPauseButtonClick}>
@@ -295,6 +297,7 @@ ControlBar.propTypes = {
     onToggleSpeedMenu: PropTypes.func,
     onToggleSideDrawer: PropTypes.func,
     onToggleSources: PropTypes.func, // fork: sources drawer, see CUSTOM.md
+    seekThumbnails: PropTypes.object, // fork: seek-bar thumbnails, see CUSTOM.md
     onToggleOptionsMenu: PropTypes.func,
     shellCastSupported: PropTypes.bool,
     onToggleCastDevicesMenu: PropTypes.func,
