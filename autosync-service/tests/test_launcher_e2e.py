@@ -5,6 +5,8 @@
 - when the shell exits, the launcher stops: no port left open, no process left
   (a grandchild of the shell included);
 - when the launcher is killed, the Job Object ends the shell and its children;
+- when the shell exits to install its update, the installer runs to its end,
+  the shell it opens is replaced by ours, and the services stay up meanwhile;
 - a port already taken stops the launcher before anything starts.
 
 Ports are free ones picked at random, so the real service (11488) and UI (80)
@@ -120,6 +122,24 @@ class LauncherEndToEnd(unittest.TestCase):
         self.assertTrue(self.winsys.wait_exit(report["pid"], 10), "shell still running")
         self.assertTrue(self.winsys.wait_exit(report["grandchild"], 10), "grandchild of the shell still running")
         process.wait(30)
+        self.assert_ports_closed()
+
+    def test_shell_update_runs_to_its_end_then_our_shell_starts_again(self) -> None:
+        self.configure("update")
+        process = self.start()
+        self.assertEqual(process.wait(90), 0, self.log())
+        log = self.log()
+        self.assertTrue((self.home / "installed.txt").exists(), f"installer killed before its end; log:\n{log}")
+        self.assertIn("Stremio is installing its update", log)
+        self.assertIn("closing the shell opened by the installer", log)
+        self.assertEqual(log.count("starting the shell:"), 2)
+        # Written by the second run of the shell: same UI address and flag, services still up.
+        report = json.loads(self.report.read_text(encoding="utf-8"))
+        self.assertTrue(report["afterUpdate"])
+        self.assertEqual(report["args"], ["--webui-url=http://local.strem.io/"])
+        self.assertEqual(report["webview2"], "--unsafely-treat-insecure-origin-as-secure=http://local.strem.io")
+        self.assertEqual((report["ui"], report["health"]), (200, 200))
+        self.assertEqual(self.winsys.processes_named("fake-shell-not-a-process.exe"), [])
         self.assert_ports_closed()
 
     def test_taken_port_stops_before_anything_starts(self) -> None:

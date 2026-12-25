@@ -18,7 +18,9 @@ shortcut (pythonw, no console):
 9. with the shell open: compatibility, binaries, environment and autostart
    checks, then the web UI update in the background (applied at the next start);
 10. waits for the real end of the shell (not its window: it can stay in the
-    notification area), then stops the listeners and exits.
+    notification area); when the shell closed to install its own update, waits
+    for that installer and starts the updated shell again;
+11. stops the listeners and exits.
 
 Each startup step logs its duration (`startup <step>: <n> ms`).
 
@@ -48,6 +50,9 @@ log = logging.getLogger("autosync.launcher")
 
 APP = "Stremio Autosync"
 SHELL_NAME = "stremio-shell-ng.exe"
+# The shell's own update ("Install now"): it downloads StremioSetup-v<version>_x64.exe,
+# starts it and exits. Inno Setup goes on in a child, StremioSetup-v<version>_x64.tmp.
+INSTALLER_PREFIX = "stremiosetup"
 UI_URL = "http://local.strem.io/"
 SHELL_BROWSER_ARGS = "--unsafely-treat-insecure-origin-as-secure=http://local.strem.io"
 EXIT_OK, EXIT_ERROR, EXIT_CANCELLED, EXIT_ALREADY_RUNNING = 0, 1, 2, 3
@@ -367,23 +372,58 @@ class Launcher:
 
         uiserver.first_page_hook = first_page
 
-    def wait_shell(self, shell: subprocess.Popen) -> None:
+    def start_shell(self, command: list[str]) -> subprocess.Popen:
+        log.info("starting the shell: %s", " ".join(command))
+        return subprocess.Popen(command, env=shell_environment(dict(os.environ)),
+                                cwd=str(Path(command[0]).parent), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def job_processes(self, matches) -> list:
+        """The processes of the job whose lowercase name matches."""
+        from . import winsys
+        members = set(self.job.process_ids())
+        return [process for process in winsys.processes()
+                if process.pid in members and matches(process.name.lower())]
+
+    def wait_shell(self, shell: subprocess.Popen) -> bool:
+        """Waits for the end of the shell. True when it closed to install its
+        own update, now finished: the shell has to be started again."""
         from . import winsys
         code = shell.wait()
         log.info("shell pid %d exited with code %s", shell.pid, code)
         if self.job is None:
-            return
-        # The shell may hand over to another process of its own (restart): follow
-        # it while one is left in the job.
+            return False
         name = self.options.get("shell_process", SHELL_NAME).lower()
         while True:
-            members = set(self.job.process_ids())
-            left = [process for process in winsys.processes()
-                    if process.pid in members and process.name.lower() == name]
+            # The installer is in the job: stopping now would kill it halfway.
+            if self.wait_installer():
+                # It opens Stremio by itself, on the official UI: ours replaces it.
+                for process in self.job_processes(lambda other: other == name):
+                    log.info("closing the shell opened by the installer: pid %d", process.pid)
+                    winsys.kill_tree(process.pid)
+                return True
+            # The shell may hand over to another process of its own (restart):
+            # follow it while one is left in the job.
+            left = self.job_processes(lambda other: other == name)
             if not left:
-                return
+                return False
             log.info("shell goes on as pid %d", left[0].pid)
             winsys.wait_exit(left[0].pid)
+
+    def wait_installer(self) -> bool:
+        """Waits for the installer started by the shell. False when there is none."""
+        from . import winsys
+        started = time.monotonic()
+        seen = False
+        while running := self.job_processes(lambda other: other.startswith(INSTALLER_PREFIX)):
+            if not seen:
+                log.info("Stremio is installing its update, waiting for it: %s",
+                         ", ".join(f"{process.name} (pid {process.pid})" for process in running))
+                seen = True
+            winsys.wait_exit(running[0].pid)
+        if seen:
+            log.info("Stremio update finished after %d s", round(time.monotonic() - started))
+        return seen
 
     def after_shell(self, ui_root: Path) -> threading.Thread | None:
         """What the shell does not need to start: compatibility, binaries,
@@ -467,16 +507,17 @@ class Launcher:
         try:
             with step("/health"):
                 self.wait_health()
-            log.info("starting the shell: %s", " ".join(command))
             with step("shell process created"):
-                shell = subprocess.Popen(command, env=shell_environment(dict(os.environ)),
-                                         cwd=str(Path(command[0]).parent), stdin=subprocess.DEVNULL,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                shell = self.start_shell(command)
             shell_at = time.monotonic()
             log.info("startup total to the shell: %d ms since the shortcut", self.clock.since_origin_ms())
             self.watch_first_page(shell_at)
             update = self.after_shell(ui_root)
-            self.wait_shell(shell)
+            while self.wait_shell(shell):
+                command = self.shell_command()  # tells the user when the update left no shell
+                if command is None:
+                    return EXIT_ERROR
+                shell = self.start_shell(command)
         finally:
             servers.stop()
             if update is not None and update.is_alive():

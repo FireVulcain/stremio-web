@@ -69,7 +69,8 @@ Ensuite, coquille ouverte :
 11. **Fermeture** : le launcher attend la fin réelle du processus de la coquille,
     pas celle de sa fenêtre (elle peut rester dans la zone de notification). Si
     la coquille passe la main à un autre `stremio-shell-ng.exe` du Job, il
-    attend aussi celui-là. Une mise à jour encore en cours a 60 s pour finir
+    attend aussi celui-là. Si elle s'est fermée pour installer sa propre mise à
+    jour (« Install now »), voir plus bas. Une mise à jour de l'UI encore en cours a 60 s pour finir
     (sinon elle reprend au lancement suivant). Ensuite il arrête le service et l'UI, vérifie que les
     ports sont fermés (sinon une erreur dans le journal), puis se termine : le
     Job arrête ce qui reste.
@@ -151,6 +152,21 @@ Deux commits différents peuvent apparaître :
   lancement de l'Action, avant son rebase sur upstream ;
 - le commit de l'UI (`web UI loaded … commit`) est le commit rebasé, celui qui
   a été construit. Il vient de `version.json`, lui-même attesté.
+
+## Mise à jour de Stremio (« Install now »)
+
+Le bandeau « A new version of Stremio is available » vient de la coquille
+officielle, pas du fork. Au clic, elle télécharge `StremioSetup-v<version>_x64.exe`,
+le lance et se ferme. L'installeur est donc un enfant de la coquille, dans le
+Job : si le launcher s'arrêtait à ce moment-là, il le tuerait, Stremio resterait
+à l'ancienne version et le bandeau reviendrait sans fin.
+
+Quand la coquille se ferme, le launcher cherche donc un `StremioSetup*` dans le
+Job. S'il y en a un, il attend sa fin (le service et l'UI restent en route),
+ferme le Stremio que l'installeur ouvre de lui-même (il serait sur l'UI
+officielle), puis relance la coquille mise à jour sur l'UI du fork. Le journal
+le dit : `Stremio is installing its update`, puis `Stremio update finished`.
+Le launcher ne télécharge et n'installe rien lui-même.
 
 ## Le service se met à jour à la main
 
